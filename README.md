@@ -4,7 +4,7 @@
 
 ## Возможности
 
-- **Синхронизация буфера обмена** между всеми устройствами в локальной сети
+- **Синхронизация буфера обмена** между всеми устройствами в локальной сети (P2P: mDNS-обнаружение + WebSocket)
 - **История записей** с указанием устройства-источника и времени
 - **Поиск и теги** для быстрого доступа к часто используемым записям
 - **Закрепление** важных записей
@@ -29,16 +29,30 @@
 ### Сборка для Desktop
 
 ```bash
-# Windows .msi / .exe
+# Windows .msi / .exe (только на Windows)
 ./gradlew composeApp:packageMsi
 ./gradlew composeApp:packageExe
 
 # macOS .dmg
 ./gradlew composeApp:packageDmg
+# или через скрипт (обходит проблему xattr в.managed-каталогах):
+./scripts/build-dmg.sh
 
 # Запуск в режиме разработки
 ./gradlew composeApp:run
 ```
+
+### Нативные установщики
+
+| Платформа | Формат | Команда | Примечание |
+|-----------|--------|---------|------------|
+| macOS | `.dmg` | `./gradlew composeApp:packageDmg` | требует JDK 17+ |
+| Windows | `.msi` | `./gradlew composeApp:packageMsi` | только на Windows |
+| Windows | `.exe` | `./gradlew composeApp:packageExe` | только на Windows |
+
+Установщики собираются через `jpackage` (настройка `nativeDistributions` в
+`composeApp/build.gradle.kts`). CI (GitHub Actions) собирает все форматы
+нативно на соответствующих раннерах.
 
 ## Архитектура
 
@@ -69,6 +83,8 @@ universal-clipboard-sync/
 
 ## Планы развития
 
+- [x] P2P синхронизация между устройствами (mDNS + WebSocket) — реализовано
+- [x] Нативные установщики (.msi, .dmg) — настроено, собирается через CI
 - [ ] Шифрование трафика между устройствами
 - [ ] Экспорт/импорт истории
 - [ ] Глобальные горячие клавиши для быстрого доступа

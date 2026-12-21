@@ -17,3 +17,5 @@ build.log
 local.properties
 *.key
 *.psk
+# Build artifacts (installers are uploaded to GitHub Releases)
+dist/

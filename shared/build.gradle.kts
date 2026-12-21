@@ -27,6 +27,7 @@ kotlin {
         val desktopMain by getting {
             dependencies {
                 implementation(libs.sqldelight.driver)
+                implementation(libs.sqlite.jdbc)
                 implementation(libs.ktor.client.core)
                 implementation(libs.ktor.client.cio)
                 implementation(libs.ktor.client.websockets)
@@ -35,6 +36,12 @@ kotlin {
                 implementation(libs.ktor.server.cio)
                 implementation(libs.jmdns)
                 implementation(libs.logback.classic)
+            }
+        }
+        val desktopTest by getting {
+            dependencies {
+                implementation(libs.kotlin.test)
+                implementation(libs.coroutines.core)
             }
         }
     }

@@ -11,6 +11,8 @@ kotlin {
         val desktopMain by getting {
             dependencies {
                 implementation(project(":shared"))
+                implementation(libs.sqldelight.driver)
+                implementation(libs.sqlite.jdbc)
                 implementation(compose.desktop.currentOs)
                 implementation(compose.material3)
                 implementation(compose.materialIconsExtended)
@@ -32,7 +34,7 @@ compose.desktop {
             )
             
             packageName = "Universal Clipboard Sync"
-            packageVersion = "1.0.0"
+            packageVersion = "1.1.0"
             
             linux {
                 shortcut = true

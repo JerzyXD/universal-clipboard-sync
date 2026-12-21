@@ -29,6 +29,12 @@ CREATE TRIGGER clip_ad AFTER DELETE ON ClipEntry BEGIN
     DELETE FROM ClipEntryFTS WHERE rowid = old.id;
 END;
 
+selectByHash:
+SELECT * FROM ClipEntry WHERE contentHash = :hash LIMIT 1;
+
+existsByHash:
+SELECT EXISTS(SELECT 1 FROM ClipEntry WHERE contentHash = :hash);
+
 selectAll:
 SELECT * FROM ClipEntry ORDER BY createdAt DESC LIMIT :limit OFFSET :offset;
 

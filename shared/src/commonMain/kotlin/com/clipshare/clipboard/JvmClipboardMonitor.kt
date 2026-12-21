@@ -19,8 +19,10 @@ class JvmClipboardMonitor(
     private val deviceId: String,
     private val deviceName: String,
     private val scope: CoroutineScope,
-    private val onNewEntry: (ClipEntry) -> Unit,
 ) {
+    /** Вызывается при обнаружении новой записи (можно заменить после создания). */
+    var onNewEntry: (ClipEntry) -> Unit = {}
+
     private val systemClipboard = Toolkit.getDefaultToolkit().systemClipboard
     private val _changes = MutableSharedFlow<ClipEntry>()
     private var lastHash: String = ""
