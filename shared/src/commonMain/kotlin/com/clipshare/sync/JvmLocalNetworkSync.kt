@@ -23,7 +23,7 @@ class JvmLocalNetworkSync(
 ) : SyncTransport {
 
     private val _peers = MutableStateFlow<List<PeerInfo>>(emptyList())
-    private val _incoming = MutableMutableSharedFlow<ClipEntry>()
+    private val _incoming = MutableSharedFlow<ClipEntry>()
     private var jmdns: JmDNS? = null
     private var serverSocket: ServerSocket? = null
     private val connectedPeers = ConcurrentHashMap<String, PeerConnection>()
@@ -75,7 +75,7 @@ class JvmLocalNetworkSync(
 
     override fun discoveredPeers(): Flow<List<PeerInfo>> = _peers.asStateFlow()
 
-    private suspend fun startWebSocketServer(): Int {
+    private suspend fun startWebSocketServer(): Int = coroutineScope {
         val socket = ServerSocket(0) // случайный свободный порт
         serverSocket = socket
         
@@ -90,7 +90,7 @@ class JvmLocalNetworkSync(
             }
         }
         
-        return socket.localPort
+        socket.localPort
     }
 
     private fun startMdnsAdvertising(port: Int) {
