@@ -1,0 +1,58 @@
+CREATE TABLE ClipEntry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    contentType TEXT NOT NULL,
+    text TEXT,
+    imagePath TEXT,
+    sourceDeviceId TEXT NOT NULL,
+    sourceDeviceName TEXT NOT NULL,
+    createdAt INTEGER NOT NULL,
+    contentHash TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    tags TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX idx_clip_created ON ClipEntry(createdAt DESC);
+CREATE INDEX idx_clip_hash ON ClipEntry(contentHash);
+CREATE INDEX idx_clip_device ON ClipEntry(sourceDeviceId);
+
+CREATE VIRTUAL TABLE ClipEntryFTS USING fts5(
+    text,
+    content='ClipEntry',
+    content_rowid='id'
+);
+
+CREATE TRIGGER clip_ai AFTER INSERT ON ClipEntry BEGIN
+    INSERT INTO ClipEntryFTS(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE TRIGGER clip_ad AFTER DELETE ON ClipEntry BEGIN
+    DELETE FROM ClipEntryFTS WHERE rowid = old.id;
+END;
+
+selectAll:
+SELECT * FROM ClipEntry ORDER BY createdAt DESC LIMIT :limit OFFSET :offset;
+
+search:
+SELECT ClipEntry.* FROM ClipEntry
+JOIN ClipEntryFTS ON ClipEntry.id = ClipEntryFTS.rowid
+WHERE ClipEntryFTS MATCH :query
+ORDER BY ClipEntry.createdAt DESC
+LIMIT :limit;
+
+insert:
+INSERT INTO ClipEntry(contentType, text, imagePath, sourceDeviceId, sourceDeviceName, createdAt, contentHash, pinned, tags)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+delete:
+DELETE FROM ClipEntry WHERE id = :id;
+
+updatePinned:
+UPDATE ClipEntry SET pinned = :pinned WHERE id = :id;
+
+trimToLimit:
+DELETE FROM ClipEntry WHERE id NOT IN (
+    SELECT id FROM ClipEntry ORDER BY createdAt DESC LIMIT :maxEntries
+);
+
+lastInsertedRowId:
+SELECT last_insert_rowid();
