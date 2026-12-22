@@ -1,79 +1,137 @@
-# Universal Clipboard Sync
+# Universal Clipboard Sync (macOS)
 
-Кроссплатформенное приложение для синхронизации буфера обмена между Windows и macOS устройствами через локальную сеть.
+Нативное macOS-приложение для синхронизации буфера обмена через локальную сеть.
+
+**Версия:** 1.0
 
 ## Возможности
 
-- **Синхронизация буфера обмена** между всеми устройствами в локальной сети
+- **Синхронизация буфера обмена** между устройствами в локальной сети (P2P: mDNS-обнаружение + WebSocket)
 - **История записей** с указанием устройства-источника и времени
-- **Поиск и теги** для быстрого доступа к часто используемым записям
+- **Поиск** по истории (FTS5 или LIKE)
 - **Закрепление** важных записей
-- **Настройка лимита истории** (или безлимит)
+- **Настройка лимита истории** (или безлимит через чек-бокс)
 - **P2P синхронизация** без облака — всё остаётся в вашей локальной сети
+- **Меню-бар** для быстрого доступа
 
 ## Технологии
 
-- **Kotlin Multiplatform** — общая логика для всех платформ
-- **Compose Multiplatform** — единый UI для Desktop (Windows + macOS)
-- **SQLDelight** — локальная база данных SQLite для истории
-- **Ktor WebSocket** — P2P синхронизация между устройствами
-- **JmDNS** — обнаружение устройств в локальной сети
+- **Swift 5.9+** — нативная производительность
+- **SwiftUI** — современный декларативный UI
+- **Network.framework** — mDNS + WebSocket без внешних зависимостей
+- **SQLite3** — системная библиотека для хранения истории
+- **CryptoKit** — SHA-256 для дедупликации
 
 ## Сборка
 
 ### Требования
 
-- JDK 17+ (OpenJDK recommended)
-- Gradle 8.5+
+- macOS 13.0+
+- Xcode 15+ или Swift 5.9+
 
-### Сборка для Desktop
+### Сборка
 
 ```bash
-# Windows .msi / .exe
-./gradlew composeApp:packageMsi
-./gradlew composeApp:packageExe
+cd macos-client
+./scripts/build-app.sh
+```
 
-# macOS .dmg
-./gradlew composeApp:packageDmg
+Создаст:
+- `ClipShare.app` — готовое приложение
+- `ClipShare-1.0.dmg` — установщик
 
-# Запуск в режиме разработки
-./gradlew composeApp:run
+Или вручную:
+```bash
+cd macos-client
+swift build -c release
+.build/release/ClipShareMac
 ```
 
 ## Архитектура
 
 ```
-universal-clipboard-sync/
-├── shared/                 # Общая логика (KMP)
-│   ├── commonMain/         # Модель данных, настройки, интерфейс синхронизации
-│   ├── jvmMain/            # JVM реализация (clipboard, sync, storage)
-│   └── sqldelight/         # Схема БД
-├── composeApp/             # UI (Compose Desktop)
-│   └── jvmMain/            # MainScreen, SettingsDialog
-└── gradle/                 # Version catalog
+macos-client/
+├── Package.swift                 # SPM конфигурация
+├── Sources/ClipShareMac/
+│   ├── ClipShareMacApp.swift     # Точка входа (@main), MenuBarExtra
+│   ├── AppState.swift            # Глобальное состояние, координация
+│   ├── Models.swift              # ClipEntry, SyncMessage, PeerInfo
+│   ├── SettingsStore.swift       # Настройки (UserDefaults)
+│   ├── ClipboardMonitor.swift    # Монитор буфера (NSPasteboard)
+│   ├── ClipHistoryStore.swift    # SQLite хранилище истории
+│   ├── SyncEngine.swift          # mDNS + WebSocket синхронизация
+│   ├── MainView.swift            # Главное окно (поиск, история)
+│   ├── SettingsView.swift        # Диалог настроек
+│   └── Utils.swift              # SHA-256, парсинг адресов
+├── Tests/ClipShareMacTests/     # Unit-тесты
+└── scripts/build-app.sh          # Сборка .app + .dmg
 ```
+
+## Протокол синхронизации
+
+- **mDNS**: сервис `_clipshare._tcp.local`
+- **TXT-ключи**: `deviceId`, `deviceName`, `port`
+- **WebSocket**: JSON-сообщения `hello`, `entry`, `historyRequest`, `historyResponse`
+- **Дедупликация**: SHA-256 хеш контента
 
 ## Как это работает
 
-1. **Мониторинг буфера** — JVM приложение опрашивает системный буфер обмена (AWT Toolkit)
-2. **Сохранение в историю** — все записи сохраняются в SQLite через SQLDelight
+1. **Мониторинг буфера** — приложение опрашивает системный буфер обмена (NSPasteboard.changeCount каждые 500 мс)
+2. **Сохранение в историю** — все записи сохраняются в SQLite (системный SQLite3 через C API)
 3. **mDNS обнаружение** — устройства находят друг друга через `_clipshare._tcp.local`
 4. **WebSocket синхронизация** — при обнаружении нового устройства устанавливается P2P соединение
 5. **Дедупликация** — записи хешируются (SHA-256), дубликаты не сохраняются
 
 ## Настройки
 
-- **Max history entries** — максимальное количество записей (0 = безлимит)
-- **Device name** — имя устройства, отображаемое другим устройствам
-- **Enable sync** — включить/выключить синхронизацию
+- **Имя устройства** — как это устройство отображается другим
+- **Максимум записей в истории** — число записей (0 = безлимит)
+- **Без лимита записей** (чек-бокс) — блокирует поле ввода, но не меняет значение
+- **Синхронизация включена** — вкл/выкл синхронизации
+- **Ручное подключение** (host:port) — fallback, если mDNS не работает
+
+## Особенности реализации
+
+### 1. Монитор буфера обмена
+- Опрос `NSPasteboard.changeCount` каждые 500 мс
+- Дедупликация через SHA-256
+- Подавление эха при копировании из истории
+
+### 2. mDNS обнаружение
+- `NetService` — регистрация сервиса
+- `NetServiceBrowser` — поиск других устройств
+- TXT-ключи: `deviceId`, `deviceName`, `port`
+
+### 3. WebSocket сервер
+- `NWListener` на случайном порту
+- Ручная обработка WS-кадров (RFC 6455)
+- Поддержка mask/unmask, ping/pong, close
+
+### 4. SQLite хранилище
+- Системный SQLite3 через C API
+- FTS5 для полнотекстового поиска (с фолбэком на LIKE)
+- Дедупликация по `content_hash`
+- Закреплённые записи всегда сверху
+
+### 5. SwiftUI UI
+- `MenuBarExtra` — быстрый доступ из строки меню
+- `LazyVStack` — эффективный список
+- `.contextMenu` — контекстное меню
+- `.formStyle(.grouped)` — настройки
+
+## Известные ограничения
+
+1. **Только текст** — изображения не синхронизируются
+2. **macOS 13+** — используется SwiftUI 4+, недоступен на более старых версиях
 
 ## Планы развития
 
-- [ ] iOS/iPadOS клиент (при наличии Apple Developer account)
+- [x] Нативный macOS-клиент (Swift + SwiftUI) — v1.0
 - [ ] Шифрование трафика между устройствами
 - [ ] Экспорт/импорт истории
 - [ ] Глобальные горячие клавиши для быстрого доступа
 - [ ] OCR для изображений в буфере
+- [ ] Linux-клиент
 
 ## Лицензия
 

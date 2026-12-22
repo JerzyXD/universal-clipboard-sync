@@ -3,6 +3,7 @@
 build/
 !gradle/wrapper/gradle-wrapper.jar
 kotlin-js-store/
+build.log
 
 # IDE
 .idea/
@@ -16,3 +17,10 @@ kotlin-js-store/
 local.properties
 *.key
 *.psk
+# Build artifacts (installers are uploaded to GitHub Releases)
+
+# Swift / macOS client
+macos-client/.build/
+macos-client/*.dmg
+macos-client/*.app/
+dist/
