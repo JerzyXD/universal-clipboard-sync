@@ -24,6 +24,7 @@ final class SyncEngine: NSObject {
     private var mdnsService: NetService?
     private var mdnsBrowser: NetServiceBrowser?
     private var resolvedServices: [String: NetService] = [:]
+    private let resolvedServicesLock = NSLock()
     private let stateQueue = DispatchQueue(label: "com.clipshare.sync.state")
     private var peers: [String: PeerInfo] = [:]
     private var running = false
@@ -52,11 +53,17 @@ final class SyncEngine: NSObject {
             connections.removeAll()
             peers.removeAll()
         }
+        outboundTasksLock.lock()
+        outboundTasks.values.forEach { $0.cancel() }
+        outboundTasks.removeAll()
+        outboundTasksLock.unlock()
         mdnsBrowser?.stop()
         mdnsBrowser = nil
         mdnsService?.stop()
         mdnsService = nil
+        resolvedServicesLock.lock()
         resolvedServices.removeAll()
+        resolvedServicesLock.unlock()
         listener?.cancel()
         listener = nil
         publishPeers()
@@ -182,9 +189,12 @@ final class SyncEngine: NSObject {
     }
 
     /// Разбирает буфер как поток WS-кадров; вызывает completion с остатком.
+    /// Поддерживает фрагментированные сообщения (RFC 6455 секции 5.4, 5.5).
     private func processFrames(_ buffer: Data, connection: NWConnection, completion: @escaping (Data) -> Void) {
         let data = buffer
         var offset = 0
+        var fragmentBuffer = Data()
+        var fragmentOpcode: UInt8 = 0x1
 
         func nextFrame() -> (opcode: UInt8, payload: Data, final: Bool)? {
             guard data.count - offset >= 2 else { return nil }
@@ -229,9 +239,25 @@ final class SyncEngine: NSObject {
 
         while let frame = nextFrame() {
             switch frame.opcode {
+            case 0x0: // continuation
+                fragmentBuffer.append(frame.payload)
+                if frame.final {
+                    // Завершили фрагментированное сообщение
+                    if let message = String(data: fragmentBuffer, encoding: .utf8) {
+                        self.handleMessage(message, from: connection)
+                    }
+                    fragmentBuffer = Data()
+                    fragmentOpcode = 0x1
+                }
             case 0x1: // text
-                if let message = String(data: frame.payload, encoding: .utf8) {
-                    self.handleMessage(message, from: connection)
+                if !frame.final {
+                    // Начало фрагментированного сообщения
+                    fragmentOpcode = frame.opcode
+                    fragmentBuffer = frame.payload
+                } else {
+                    if let message = String(data: frame.payload, encoding: .utf8) {
+                        self.handleMessage(message, from: connection)
+                    }
                 }
             case 0x8: // close
                 connection.cancel()
@@ -349,14 +375,18 @@ final class SyncEngine: NSObject {
 
     private var outboundTasks: [String: URLSessionWebSocketTask] = [:]
     private let outboundQueue = DispatchQueue(label: "com.clipshare.outbound")
+    private let outboundTasksLock = NSLock()
 
     private func connectToPeer(_ peer: PeerInfo) {
-        outboundQueue.sync {
-            guard outboundTasks[peer.deviceId] == nil else { return }
-            let task = makeWebSocketTask(host: peer.host, port: peer.port)
-            outboundTasks[peer.deviceId] = task
-            runOutbound(task, peer: peer)
+        outboundTasksLock.lock()
+        guard outboundTasks[peer.deviceId] == nil else {
+            outboundTasksLock.unlock()
+            return
         }
+        let task = makeWebSocketTask(host: peer.host, port: peer.port)
+        outboundTasks[peer.deviceId] = task
+        outboundTasksLock.unlock()
+        runOutbound(task, peer: peer)
     }
 
     /// Ручное подключение к пиру по host:port (fallback, если mDNS не работает).
@@ -403,7 +433,9 @@ final class SyncEngine: NSObject {
 extension SyncEngine: NetServiceBrowserDelegate, NetServiceDelegate {
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
         service.delegate = self
-        stateQueue.sync { resolvedServices[service.name] = service }
+        resolvedServicesLock.lock()
+        resolvedServices[service.name] = service
+        resolvedServicesLock.unlock()
         service.resolve(withTimeout: 5.0)
     }
 
@@ -437,7 +469,9 @@ extension SyncEngine: NetServiceBrowserDelegate, NetServiceDelegate {
     }
 
     func netServiceDidStop(_ sender: NetService) {
-        stateQueue.sync { resolvedServices.removeValue(forKey: sender.name) }
+        resolvedServicesLock.lock()
+        resolvedServices.removeValue(forKey: sender.name)
+        resolvedServicesLock.unlock()
         if let txtData = sender.txtRecordData() {
             let txtDict = NetService.dictionary(fromTXTRecord: txtData)
             if let idData = txtDict["deviceId"] {
@@ -492,11 +526,11 @@ extension SyncEngine: NetServiceBrowserDelegate, NetServiceDelegate {
                 }
                 self.runOutbound(task, peer: peer)
             case .failure:
-                self.outboundQueue.sync {
-                    if self.outboundTasks[peer.deviceId] === task {
-                        self.outboundTasks.removeValue(forKey: peer.deviceId)
-                    }
+                outboundTasksLock.lock()
+                if outboundTasks[peer.deviceId] === task {
+                    outboundTasks.removeValue(forKey: peer.deviceId)
                 }
+                outboundTasksLock.unlock()
                 // Переподключение с задержкой (до 30с).
                 let delay = min(backoff * 2, 30)
                 DispatchQueue.global().asyncAfter(deadline: .now() + backoff) {

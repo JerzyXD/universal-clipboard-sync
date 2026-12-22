@@ -45,13 +45,20 @@ final class ClipboardMonitor {
     }
 
     private func currentTextHash() -> String {
+        lock.lock()
+        defer { lock.unlock() }
         guard let text = pasteboard.string(forType: .string), !text.isEmpty else { return "" }
         return Hashing.sha256Hex(text)
     }
 
     private func checkClipboard() {
-        guard let text = pasteboard.string(forType: .string), !text.isEmpty else { return }
+        lock.lock()
+        let text = pasteboard.string(forType: .string)
+        lock.unlock()
+        
+        guard let text, !text.isEmpty else { return }
         let hash = Hashing.sha256Hex(text)
+        
         lock.lock()
         let changed = hash != lastHash
         if changed { lastHash = hash }

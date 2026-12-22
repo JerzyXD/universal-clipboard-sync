@@ -134,22 +134,24 @@ final class ClipHistoryStore {
     // MARK: - Public API
 
     /// Добавить запись. Возвращает id или nil, если дубликат (по хешу).
+    /// Атомарно: проверка + вставка в одной транзакции, чтобы избежать гонки
+    /// при одновременных вставках из разных очередей.
     @discardableResult
     func addEntry(_ entry: ClipEntry) -> Int64? {
-        if existsByHash(entry.contentHash) { return nil }
         let sql = """
-        INSERT INTO clip_entries
+        INSERT OR IGNORE INTO clip_entries
             (content_type, text, image_path, source_device_id, source_device_name,
              created_at, content_hash, pinned, tags)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         lock.lock()
+        defer { lock.unlock() }
+        guard let db else { return nil }
         var statement: OpaquePointer?
-        guard let db, sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-            lock.unlock()
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
             return nil
         }
-        defer { sqlite3_finalize(statement); lock.unlock() }
+        defer { sqlite3_finalize(statement) }
         bindText(statement, 1, entry.contentType.rawValue)
         bindText(statement, 2, entry.text)
         bindText(statement, 3, entry.imagePath)
@@ -160,7 +162,9 @@ final class ClipHistoryStore {
         sqlite3_bind_int64(statement, 8, entry.pinned ? 1 : 0)
         bindText(statement, 9, entry.tags.joined(separator: ","))
         if sqlite3_step(statement) == SQLITE_DONE {
-            return sqlite3_last_insert_rowid(db)
+            // sqlite3_changes вернёт 1 если вставили, 0 если INSERT OR IGNORE пропускает дубликат
+            let inserted = sqlite3_changes(db)
+            return inserted > 0 ? sqlite3_last_insert_rowid(db) : nil
         }
         return nil
     }
@@ -226,11 +230,9 @@ final class ClipHistoryStore {
     }
 
     func delete(id: Int64) {
-        try? exec("BEGIN")
         _ = query("DELETE FROM clip_entries WHERE id = ?") { stmt in
             sqlite3_bind_int64(stmt, 1, id)
         }
-        try? exec("COMMIT")
     }
 
     func setPinned(id: Int64, pinned: Bool) {
