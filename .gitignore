@@ -18,4 +18,9 @@ local.properties
 *.key
 *.psk
 # Build artifacts (installers are uploaded to GitHub Releases)
+
+# Swift / macOS client
+macos-client/.build/
+macos-client/*.dmg
+macos-client/*.app/
 dist/
