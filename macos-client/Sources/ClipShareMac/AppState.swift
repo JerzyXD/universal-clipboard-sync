@@ -52,7 +52,7 @@ final class AppState: ObservableObject {
                 if enabled { self.sync.start() } else { self.sync.stop() }
             }
 
-        settings.$maxHistoryEntries
+        let maxHistoryCancellable = settings.$maxHistoryEntries
             .removeDuplicates()
             .debounce(for: .milliseconds(300), scheduler: DispatchQueue.main)
             .sink { [weak self] limit in
@@ -62,7 +62,10 @@ final class AppState: ObservableObject {
                     Task { @MainActor in self.reloadHistory() }
                 }
             }
-            .store(in: &cancellables)
+        
+        // Сохраняем обе отписки
+        cancellables.insert(settingsCancellable!)
+        cancellables.insert(maxHistoryCancellable)
     }
 
     /// Применить смену имени устройства (вызывается по кнопке «Готово» в настройках):
