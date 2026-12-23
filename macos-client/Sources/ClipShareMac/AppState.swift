@@ -32,6 +32,14 @@ final class AppState: ObservableObject {
         clipboard = ClipboardMonitor()
         sync = SyncEngine(settings: settings)
 
+        // SyncEngine может запросить историю для ответа на historyRequest
+        // (двусторонняя синхронизация: Windows -> macOS тоже получает историю).
+        sync.historyProvider = { [weak self] in
+            guard let self else { return [] }
+            let limit = self.settings.maxHistoryEntries > 0 ? self.settings.maxHistoryEntries : nil
+            return self.store.history(limit: limit)
+        }
+
         clipboard.onNewText = { [weak self] text in
             self?.handleLocalClipboard(text)
         }

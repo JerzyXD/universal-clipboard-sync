@@ -85,6 +85,9 @@ public class AppState : INotifyPropertyChanged
         _clipboard = new ClipboardMonitor();
         _sync = new SyncEngine(_settings);
 
+        // SyncEngine может запросить историю для ответа на historyRequest.
+        _sync.HistoryProvider = () => _store.GetHistory(_settings.MaxHistoryEntries > 0 ? _settings.MaxHistoryEntries : null);
+
         // Монитор буфера: новая запись -> БД + broadcast пирам
         _clipboard.OnNewText += entry =>
         {

@@ -44,6 +44,12 @@ public class SyncEngine : IDisposable
     private bool _disposed;
     private int _listenPort;
 
+    /// <summary>
+    /// Провайдер истории для ответов на historyRequest.
+    /// Устанавливается из AppState (возвращает актуальную историю).
+    /// </summary>
+    public Func<List<ClipEntry>>? HistoryProvider { get; set; }
+
     /// <summary>Порт, на котором слушает WebSocket-сервер этого устройства (0 если не запущен).</summary>
     public int ListenPort => _listenPort;
 
@@ -483,7 +489,12 @@ public class SyncEngine : IDisposable
                         {
                             var message = messageBuilder.ToString();
                             messageBuilder.Clear();
-                            ProcessMessage(message);
+                            // Reply-колбэк: отправить ответ через то же входящее соединение.
+                            ProcessMessage(message, json =>
+                            {
+                                var bytes = Encoding.UTF8.GetBytes(json);
+                                return WriteWebSocketFrameAsync(stream, bytes, token);
+                            });
                         }
                     }
                 }
@@ -499,7 +510,7 @@ public class SyncEngine : IDisposable
         }
     }
 
-    private void ProcessMessage(string rawMessage)
+    private void ProcessMessage(string rawMessage, Func<string, Task>? replyAsync = null)
     {
         try
         {
@@ -518,7 +529,8 @@ public class SyncEngine : IDisposable
                         EmitIncomingEntry(message.Entry);
                     break;
                 case "historyRequest":
-                    // Ответ на запрос истории — в текущей реализации не отправляем
+                    // Пир запросил историю — отправляем свою.
+                    SendHistoryResponse(replyAsync);
                     break;
                 case "historyResponse":
                     foreach (var entry in message.Entries)
@@ -532,6 +544,26 @@ public class SyncEngine : IDisposable
         {
             // Невалидный JSON — проигнорируем
         }
+    }
+
+    /// <summary>
+    /// Сформировать и отправить historyResponse с нашей историей.
+    /// </summary>
+    private void SendHistoryResponse(Func<string, Task>? replyAsync)
+    {
+        if (replyAsync == null || HistoryProvider == null) return;
+
+        var entries = HistoryProvider();
+        var response = new SyncMessage
+        {
+            Type = "historyResponse",
+            DeviceId = _settings.DeviceId,
+            DeviceName = _settings.DeviceName,
+            Entries = entries
+        };
+
+        var json = JsonSerializer.Serialize(response);
+        _ = replyAsync(json);
     }
 
     private void HandleHelloMessage(SyncMessage message)
@@ -771,7 +803,12 @@ public class SyncEngine : IDisposable
                     var message = messageBuilder.ToString();
                     messageBuilder.Clear();
 
-                    ProcessMessage(message);
+                    // Reply-колбэк: отправить ответ через то же исходящее соединение.
+                    ProcessMessage(message, json =>
+                    {
+                        var bytes = Encoding.UTF8.GetBytes(json);
+                        return ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, _cts?.Token ?? default);
+                    });
                 }
             }
         }

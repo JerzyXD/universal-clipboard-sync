@@ -21,6 +21,8 @@ final class SyncEngine: NSObject {
     private var localAddressValue: String = ""
 
     private let settings: SettingsStore
+    /// Провайдер истории для ответов на historyRequest (устанавливается из AppState).
+    var historyProvider: (() -> [ClipEntry])?
     private var listener: NWListener?
     private var connections: [NWConnection] = []
     private var mdnsService: NetService?
@@ -151,8 +153,11 @@ final class SyncEngine: NSObject {
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
-                self?.registerConnection(connection)
-                self?.receiveLoop(connection, buffer: Data())
+                // Сначала WS handshake (как делает Windows-сервер), затем кадры.
+                self?.performHandshake(on: connection) {
+                    self?.registerConnection(connection)
+                    self?.receiveLoop(connection, buffer: Data())
+                }
             case .failed, .cancelled:
                 self?.removeConnection(connection)
             default:
@@ -160,6 +165,71 @@ final class SyncEngine: NSObject {
             }
         }
         connection.start(queue: DispatchQueue(label: "com.clipshare.conn"))
+    }
+
+    /// WebSocket handshake (RFC 6455): читаем HTTP Upgrade-запрос, отвечаем
+    /// 101 Switching Protocols. Без этого Windows-клиент (ClientWebSocket)
+    /// не может подключиться к macOS-серверу.
+    private func performHandshake(on connection: NWConnection, completion: @escaping () -> Void) {
+        var buffer = Data()
+        func readNext() {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+                guard let self, self.running, error == nil else {
+                    connection.cancel()
+                    return
+                }
+                if let data { buffer.append(data) }
+
+                if let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                    let headers = String(decoding: buffer[buffer.startIndex..<headerEnd.lowerBound], as: UTF8.self)
+                    guard let key = Self.webSocketKey(from: headers) else {
+                        // Не WS-запрос — закрываем соединение.
+                        connection.cancel()
+                        return
+                    }
+                    let accept = Self.webSocketAccept(for: key)
+                    let response = "HTTP/1.1 101 Switching Protocols\r\n" +
+                        "Upgrade: websocket\r\n" +
+                        "Connection: Upgrade\r\n" +
+                        "Sec-WebSocket-Accept: \(accept)\r\n" +
+                        "\r\n"
+                    let responseData = Data(response.utf8)
+                    connection.send(content: responseData, completion: .contentProcessed { [weak self] _ in
+                        guard let self else { return }
+                        // Остаток после заголовков может содержать уже пришедшие WS-кадры.
+                        let leftover = buffer.suffix(from: headerEnd.upperBound)
+                        self.receiveLoop(connection, buffer: Data(leftover))
+                        completion()
+                    })
+                    return
+                }
+
+                if isComplete {
+                    connection.cancel()
+                    return
+                }
+                readNext()
+            }
+        }
+        readNext()
+    }
+
+    /// Извлекает значение заголовка Sec-WebSocket-Key из HTTP-запроса.
+    private static func webSocketKey(from headers: String) -> String? {
+        for line in headers.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.lowercased().hasPrefix("sec-websocket-key:") {
+                return String(trimmed.dropFirst("sec-websocket-key:".count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
+    /// Sec-WebSocket-Accept = base64(SHA1(key + GUID)), как требует RFC 6455.
+    private static func webSocketAccept(for key: String) -> String {
+        let combined = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        let digest = Insecure.SHA1.hash(data: Data(combined.utf8))
+        return Data(digest).base64EncodedString()
     }
 
     private func registerConnection(_ connection: NWConnection) {
@@ -341,11 +411,12 @@ final class SyncEngine: NSObject {
                 emitIncoming(entry)
             }
         case "historyRequest":
-            // Пир запросил историю — отправляем свою ( как в JVM-версии:
-            // полноценная история подключается через провайдер ).
+            // Пир запросил историю — отправляем свою реальную историю.
+            let entries = historyProvider?() ?? []
             let reply = SyncMessage(type: "historyResponse",
                                     deviceId: settings.deviceId,
-                                    deviceName: settings.deviceName)
+                                    deviceName: settings.deviceName,
+                                    entries: entries)
             if let connection {
                 send(String(decoding: try! JSONEncoder().encode(reply), as: UTF8.self), on: connection)
             }

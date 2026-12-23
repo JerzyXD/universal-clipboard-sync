@@ -11,6 +11,7 @@ on:
     paths:
       - 'macos-client/**'
       - '.github/workflows/macos-client.yml'
+  workflow_dispatch:
 
 jobs:
   build-macos:
@@ -21,6 +22,26 @@ jobs:
     - name: Build macOS client
       working-directory: macos-client
       run: ./scripts/build-app.sh
+
+    - name: Sign and notarize
+      working-directory: macos-client
+      env:
+        MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+        MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        MACOS_NOTARIZE_APPLE_ID: ${{ secrets.MACOS_NOTARIZE_APPLE_ID }}
+        MACOS_NOTARIZE_APP_PASSWORD: ${{ secrets.MACOS_NOTARIZE_APP_PASSWORD }}
+        RUNNER_TEMP: ${{ runner.temp }}
+      run: ./scripts/sign-and-notarize.sh
+
+    - name: Verify signed build
+      working-directory: macos-client
+      run: |
+        if codesign --verify --deep --strict --verbose=2 ClipShare.app 2>&1; then
+          echo "✅ Подпись валидна"
+          codesign -dv --verbose=2 ClipShare.app 2>&1 | grep -E "Authority|TeamIdentifier" || true
+        else
+          echo "⚠️  Ad-hoc подпись (секреты не заданы)"
+        fi
 
     - name: Upload macOS artifacts
       uses: actions/upload-artifact@v4
