@@ -59,10 +59,6 @@ struct MenuBarView: View {
             ForEach(appState.peers) { peer in
                 Text("  • \(peer.displayName)")
             }
-            if let address = appState.localAddress {
-                Divider()
-                Text("Это устройство: \(address)")
-            }
             Divider()
             Button("Выход") {
                 NSApplication.shared.terminate(nil)

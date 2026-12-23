@@ -9,6 +9,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
@@ -58,7 +59,7 @@
 
                 <TextBlock Grid.Column="0" 
                            Text="🔍" 
-                           FontSize="16"
+                           FontSize="16" 
                            VerticalAlignment="Center"
                            Margin="0,0,8,0"/>
 
@@ -79,8 +80,61 @@
             </Grid>
         </Border>
 
+        <!-- Панель устройств -->
+        <Border Grid.Row="2" Background="#FFF5F5F5" Padding="16,8" MaxHeight="120">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <TextBlock Grid.Row="0" 
+                           Text="Устройства в сети" 
+                           FontSize="12" 
+                           FontWeight="SemiBold"
+                           Foreground="{StaticResource SecondaryBrush}"
+                           Margin="0,0,0,8"/>
+
+                <ItemsControl Grid.Row="1" ItemsSource="{Binding Peers}" MaxHeight="80">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <WrapPanel Orientation="Horizontal"/>
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Background="White" 
+                                    BorderBrush="#FFE0E0E0" 
+                                    BorderThickness="1" 
+                                    CornerRadius="12"
+                                    Padding="8,4"
+                                    Margin="0,0,8,8"
+                                    Cursor="Hand"
+                                    MouseLeftButtonDown="PeerItem_Click"
+                                    Tag="{Binding}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="💻" 
+                                               FontSize="12" 
+                                               VerticalAlignment="Center"
+                                               Margin="0,0,4,0"/>
+                                    <TextBlock Text="{Binding DisplayName}" 
+                                               FontSize="12"
+                                               VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding Host, StringFormat= ({0}:{Port})}" 
+                                               FontSize="10"
+                                               Foreground="{StaticResource SecondaryBrush}"
+                                               VerticalAlignment="Center"
+                                               Margin="4,0,0,0"/>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </Grid>
+        </Border>
+
         <!-- Список истории -->
-        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="16,8">
+        <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto" Padding="16,8">
             <ItemsControl ItemsSource="{Binding History}">
                 <ItemsControl.ItemTemplate>
                     <DataTemplate>
@@ -165,7 +219,7 @@
         </ScrollViewer>
 
         <!-- Статус -->
-        <Border Grid.Row="3" Background="#FFFFEBEE" Padding="16,8"
+        <Border Grid.Row="4" Background="#FFFFEBEE" Padding="16,8"
                 Visibility="{Binding StatusMessage.Length, Converter={StaticResource StringToVisibilityConverter}}">
             <TextBlock Text="{Binding StatusMessage}" 
                        FontSize="12" 

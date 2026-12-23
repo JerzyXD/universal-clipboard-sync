@@ -68,6 +68,9 @@ public class AppState : INotifyPropertyChanged
 
     public SettingsStore Settings => _settings;
 
+    /// <summary>Локальный адрес этого устройства (host:port) для ручного подключения.</summary>
+    public string LocalAddress => _sync.LocalAddress;
+
     public AppState()
     {
         _settings = SettingsStore.Shared;
@@ -92,7 +95,13 @@ public class AppState : INotifyPropertyChanged
             if (id.HasValue)
             {
                 _ = _sync.BroadcastAsync(entry);
-                ReloadHistory();
+                // Обновить UI через Dispatcher (на всякий случай)
+                WpfApplication.Current?.Dispatcher.BeginInvoke(new Action(ReloadHistory));
+            }
+            else
+            {
+                // Дубликат — не добавили, но можно показать в статусе
+                WpfApplication.Current?.Dispatcher.BeginInvoke(new Action(() => StatusMessage = "Дубликат пропущен"));
             }
         };
 
@@ -149,14 +158,21 @@ public class AppState : INotifyPropertyChanged
         var limit = _settings.MaxHistoryEntries > 0 ? _settings.MaxHistoryEntries : 200;
         var entries = _store.Search(SearchText, limit);
 
-        WpfApplication.Current?.Dispatcher.Invoke(() =>
+        WpfApplication.Current?.Dispatcher.BeginInvoke(new Action(() =>
         {
             History.Clear();
             foreach (var entry in entries)
             {
                 History.Add(entry);
             }
-        });
+            
+            // Обновить заголовок окна с количеством записей
+            if (WpfApplication.Current?.MainWindow is MainWindow mw)
+            {
+                var count = _store.Count();
+                mw.Title = $"Universal Clipboard Sync ({count} записей)";
+            }
+        }));
     }
 
     public void DeleteEntry(ClipEntry entry)
@@ -187,6 +203,14 @@ public class AppState : INotifyPropertyChanged
             _store.RenameDevice(_settings.DeviceId, trimmed);
             ReloadHistory();
         }
+    }
+
+    /// <summary>
+    /// Ручное подключение к пиру по host:port.
+    /// </summary>
+    public async Task ConnectToPeerManuallyAsync(string host, int port)
+    {
+        await _sync.ConnectToPeerManuallyAsync(host, port);
     }
 
     protected void OnPropertyChanged([CallerMemberName] string? propertyName = null)

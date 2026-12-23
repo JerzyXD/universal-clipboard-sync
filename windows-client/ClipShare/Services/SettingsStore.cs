@@ -100,10 +100,16 @@ public class SettingsStore
         _maxHistoryEntries = Convert.ToInt32(key.GetValue("MaxHistoryEntries") ?? 500);
 
         // SyncEnabled
-        _syncEnabled = Convert.ToInt32(key.GetValue("SyncEnabled") ?? 1) == 1;
+        var syncEnabledValue = key.GetValue("SyncEnabled");
+        _syncEnabled = syncEnabledValue is int i ? i == 1 : 
+                       syncEnabledValue is string s ? bool.TryParse(s, out var b) && b :
+                       true;
 
         // AutoStart
-        _autoStart = Convert.ToInt32(key.GetValue("AutoStart") ?? 0) == 1;
+        var autoStartValue = key.GetValue("AutoStart");
+        _autoStart = autoStartValue is int i2 ? i2 == 1 :
+                     autoStartValue is string s2 ? bool.TryParse(s2, out var b2) && b2 :
+                     false;
     }
 
     private void SaveToRegistry(string name, object value)

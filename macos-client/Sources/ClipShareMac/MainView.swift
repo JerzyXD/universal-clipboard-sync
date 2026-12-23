@@ -1,11 +1,9 @@
 import SwiftUI
-import AppKit
 
 /// Главное окно: поиск, список истории, индикатор пиров, настройки.
 struct MainView: View {
     @EnvironmentObject private var appState: AppState
     @State private var showSettings = false
-    @State private var showDevicesList = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -14,15 +12,12 @@ struct MainView: View {
                 Text("Universal Clipboard Sync")
                     .font(.headline)
                 Spacer()
-                LocalAddressBadge(address: appState.localAddress)
-                PeersIndicator(peers: appState.peers)
-                Button {
-                    showDevicesList = true
-                } label: {
-                    Image(systemName: "desktopcomputer")
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("Локальный адрес: \(appState.localAddress)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    PeersIndicator(peers: appState.peers)
                 }
-                .buttonStyle(.borderless)
-                .help("Доступные устройства")
                 Button {
                     showSettings = true
                 } label: {
@@ -97,10 +92,6 @@ struct MainView: View {
             SettingsView()
                 .environmentObject(appState)
         }
-        .sheet(isPresented: $showDevicesList) {
-            DevicesListView()
-                .environmentObject(appState)
-        }
     }
 }
 
@@ -118,42 +109,6 @@ struct PeersIndicator: View {
                 .lineLimit(1)
         }
         .help(peers.isEmpty ? "Нет подключённых устройств" : "Устройств в сети: \(peers.count)")
-    }
-}
-
-/// Бейдж с адресом этого устройства (хост:порт) и кнопкой копирования.
-struct LocalAddressBadge: View {
-    let address: String?
-    @State private var copied = false
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "network")
-                .foregroundStyle(address == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.accentColor))
-            Text(address ?? "оффлайн")
-                .font(.caption.monospaced())
-                .foregroundStyle(address == nil ? .secondary : .primary)
-                .textSelection(.enabled)
-            Button {
-                copyAddress()
-            } label: {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    .foregroundStyle(copied ? .green : .secondary)
-            }
-            .buttonStyle(.borderless)
-            .disabled(address == nil)
-        }
-        .help(address == nil
-              ? "Синхронизация выключена — адрес недоступен"
-              : "Адрес этого устройства для ручного подключения: \(address ?? "")")
-    }
-
-    private func copyAddress() {
-        guard let address else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(address, forType: .string)
-        copied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
     }
 }
 

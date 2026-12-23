@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using ClipShare.Models;
 
 namespace ClipShare;
@@ -16,10 +17,9 @@ public partial class MainWindow : Window
 
     private void SettingsButton_Click(object sender, RoutedEventArgs e)
     {
-        var settingsWindow = new SettingsWindow
-        {
-            Owner = this
-        };
+        var settingsWindow = new SettingsWindow();
+        settingsWindow.Owner = this;
+        settingsWindow.LoadSettingsAfterOwnerSet();
         settingsWindow.ShowDialog();
     }
 
@@ -69,6 +69,19 @@ public partial class MainWindow : Window
                 {
                     appState.DeleteEntry(entry);
                 }
+            }
+        }
+    }
+
+    private void PeerItem_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is FrameworkElement element && element.Tag is PeerInfo peer)
+        {
+            // При клике на устройство можно показать детали или подключиться
+            // Пока просто выводим информацию в статус
+            if (DataContext is AppState appState)
+            {
+                appState.StatusMessage = $"Устройство: {peer.DisplayName} ({peer.Host}:{peer.Port})";
             }
         }
     }

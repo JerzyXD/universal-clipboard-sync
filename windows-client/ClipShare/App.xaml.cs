@@ -14,12 +14,12 @@ public partial class App : Application
         base.OnStartup(e);
 
         _appState = new AppState();
-        
-        // Передаём состояние в главное окно
-        if (MainWindow is MainWindow mainWin)
-        {
-            mainWin.DataContext = _appState;
-        }
+
+        // Создать главное окно и привязать состояние ДО его показа
+        var mainWin = new MainWindow();
+        mainWin.DataContext = _appState;
+        MainWindow = mainWin;
+        mainWin.Show();
 
         // Запускаем подсистемы после инициализации UI
         _appState.Start();

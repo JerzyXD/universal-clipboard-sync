@@ -24,3 +24,10 @@ macos-client/.build/
 macos-client/*.dmg
 macos-client/*.app/
 dist/
+
+# Release artifacts (uploaded to GitHub Releases only)
+release-exe/
+release/
+*.exe
+*.dmg
+*.zip

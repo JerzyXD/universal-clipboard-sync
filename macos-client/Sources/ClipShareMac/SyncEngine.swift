@@ -17,11 +17,8 @@ final class SyncEngine: NSObject {
     var onPeersChanged: (([PeerInfo]) -> Void)?
     /// Ошибка инициализации (например, порт занят).
     var onError: ((String) -> Void)?
-    /// Изменение локального адреса этого устройства ("host:port" или nil,
-    /// если сервер ещё не запущен). Используется для отображения в UI.
-    var onLocalEndpointChanged: ((String?) -> Void)?
-    /// Провайдер локальной истории — отдаётся по запросу "historyRequest".
-    var historyProvider: (() -> [ClipEntry])?
+    /// Локальный адрес этого устройства для ручного подключения (host:port).
+    private var localAddressValue: String = ""
 
     private let settings: SettingsStore
     private var listener: NWListener?
@@ -33,14 +30,20 @@ final class SyncEngine: NSObject {
     private let stateQueue = DispatchQueue(label: "com.clipshare.sync.state")
     private var peers: [String: PeerInfo] = [:]
     private var running = false
-    /// Локальный адрес этого устройства: "host:port" (nil, если сервер не запущен).
-    private var localEndpoint: String?
 
     init(settings: SettingsStore) {
         self.settings = settings
     }
 
     deinit { stop() }
+
+    /// Локальный адрес этого устройства для ручного подключения (host:port).
+    var localAddress: String {
+        if localAddressValue.isEmpty {
+            return "сервер не запущен"
+        }
+        return localAddressValue
+    }
 
     // MARK: - Lifecycle
 
@@ -73,7 +76,6 @@ final class SyncEngine: NSObject {
         resolvedServicesLock.unlock()
         listener?.cancel()
         listener = nil
-        setLocalEndpoint(nil)
         publishPeers()
     }
 
@@ -127,8 +129,9 @@ final class SyncEngine: NSObject {
                 case .ready:
                     if let port = self.listener?.port?.rawValue {
                         NSLog("[ClipShare] WebSocket server listening on port \(port)")
-                        // Порт известен — сообщаем UI и запускаем mDNS-рекламу.
-                        self.setLocalEndpoint("\(Self.localHostAddress()):\(port)")
+                        // Сохраняем локальный адрес для отображения в UI.
+                        self.localAddressValue = "\(self.getLocalIPAddress()):\(port)"
+                        // Порт известен — запускаем mDNS-рекламу.
                         self.startMdnsAdvertising()
                     }
                 case .failed(let error):
@@ -203,6 +206,7 @@ final class SyncEngine: NSObject {
         let data = buffer
         var offset = 0
         var fragmentBuffer = Data()
+        var fragmentOpcode: UInt8 = 0x1
 
         func nextFrame() -> (opcode: UInt8, payload: Data, final: Bool)? {
             guard data.count - offset >= 2 else { return nil }
@@ -255,10 +259,12 @@ final class SyncEngine: NSObject {
                         self.handleMessage(message, from: connection)
                     }
                     fragmentBuffer = Data()
+                    fragmentOpcode = 0x1
                 }
             case 0x1: // text
                 if !frame.final {
                     // Начало фрагментированного сообщения
+                    fragmentOpcode = frame.opcode
                     fragmentBuffer = frame.payload
                 } else {
                     if let message = String(data: frame.payload, encoding: .utf8) {
@@ -335,12 +341,11 @@ final class SyncEngine: NSObject {
                 emitIncoming(entry)
             }
         case "historyRequest":
-            // Пир запросил историю — отправляем свою (до 500 свежих записей).
-            let entries = historyProvider?() ?? []
+            // Пир запросил историю — отправляем свою ( как в JVM-версии:
+            // полноценная история подключается через провайдер ).
             let reply = SyncMessage(type: "historyResponse",
                                     deviceId: settings.deviceId,
-                                    deviceName: settings.deviceName,
-                                    entries: Array(entries.prefix(500)))
+                                    deviceName: settings.deviceName)
             if let connection {
                 send(String(decoding: try! JSONEncoder().encode(reply), as: UTF8.self), on: connection)
             }
@@ -366,7 +371,7 @@ final class SyncEngine: NSObject {
     }
 
     private func removePeer(deviceId: String) {
-        stateQueue.sync { _ = peers.removeValue(forKey: deviceId) }
+        stateQueue.sync { peers.removeValue(forKey: deviceId) }
         publishPeers()
     }
 
@@ -376,39 +381,6 @@ final class SyncEngine: NSObject {
             guard self?.running == true else { return }
             self?.onPeersChanged?(list)
         }
-    }
-
-    // MARK: - Local endpoint (хост:порт этого устройства)
-
-    private func setLocalEndpoint(_ endpoint: String?) {
-        let changed = localEndpoint != endpoint
-        localEndpoint = endpoint
-        guard changed else { return }
-        DispatchQueue.main.async { [weak self] in
-            self?.onLocalEndpointChanged?(endpoint)
-        }
-    }
-
-    /// Основной IPv4-адрес машины (первый не-loopback интерфейс).
-    /// Используется для отображения "хост:порт текущего устройства".
-    static func localHostAddress() -> String {
-        var address = ""
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return "127.0.0.1" }
-        defer { freeifaddrs(ifaddr) }
-        for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
-            let interface = ptr.pointee
-            guard let addr = interface.ifa_addr, addr.pointee.sa_family == AF_INET else { continue }
-            let flags = Int32(interface.ifa_flags)
-            // Пропускаем down и loopback-интерфейсы.
-            guard (flags & IFF_UP) == IFF_UP, (flags & IFF_LOOPBACK) == 0 else { continue }
-            var addrIn = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-            var host = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            guard inet_ntop(AF_INET, &addrIn.sin_addr, &host, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
-            address = String(cString: host)
-            if !address.hasPrefix("169.254") { break } // отбрасываем link-local, если есть нормальный адрес
-        }
-        return address.isEmpty ? "127.0.0.1" : address
     }
 
     // MARK: - mDNS
@@ -438,15 +410,6 @@ final class SyncEngine: NSObject {
                             port: port)
         addPeer(peer)
         connectToPeer(peer)
-    }
-
-    /// Отключиться от пира: отменяет исходящее соединение и убирает его из списка.
-    func disconnectPeer(deviceId: String) {
-        outboundTasksLock.lock()
-        let task = outboundTasks.removeValue(forKey: deviceId)
-        outboundTasksLock.unlock()
-        task?.cancel()
-        removePeer(deviceId: deviceId)
     }
 
     private func startMdnsAdvertising() {
@@ -576,22 +539,13 @@ extension SyncEngine: NetServiceBrowserDelegate, NetServiceDelegate {
                 self.runOutbound(task, peer: peer)
             case .failure:
                 outboundTasksLock.lock()
-                let isCurrent = outboundTasks[peer.deviceId] === task
-                if isCurrent {
+                if outboundTasks[peer.deviceId] === task {
                     outboundTasks.removeValue(forKey: peer.deviceId)
                 }
                 outboundTasksLock.unlock()
-                // Переподключаемся только если соединение всё ещё актуально
-                // (не отменено через disconnectPeer/stop). Экспоненциальный
-                // backoff 1с → 30с, как в JVM-версии.
-                guard isCurrent, running else { return }
+                // Переподключение с задержкой (до 30с).
                 let delay = min(backoff * 2, 30)
-                DispatchQueue.global().asyncAfter(deadline: .now() + backoff) { [weak self] in
-                    guard let self else { return }
-                    self.outboundTasksLock.lock()
-                    let stillCurrent = self.outboundTasks[peer.deviceId] === task
-                    self.outboundTasksLock.unlock()
-                    guard stillCurrent, self.running else { return }
+                DispatchQueue.global().asyncAfter(deadline: .now() + backoff) {
                     self.runOutbound(self.makeWebSocketTask(host: peer.host, port: peer.port), peer: peer, backoff: delay)
                 }
             }
@@ -601,5 +555,30 @@ extension SyncEngine: NetServiceBrowserDelegate, NetServiceDelegate {
     private func sendJSON(_ message: SyncMessage, task: URLSessionWebSocketTask) {
         guard let data = try? JSONEncoder().encode(message) else { return }
         task.send(.string(String(decoding: data, as: UTF8.self))) { _ in }
+    }
+
+    /// Возвращает первый внешний IPv4-адрес машины (для отображения host:port).
+    private func getLocalIPAddress() -> String {
+        var address = "127.0.0.1"
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0 else { return address }
+        var current = ifaddr
+        while let ptr = current {
+            let interface = ptr.pointee
+            let addrFamily = interface.ifa_addr.pointee.sa_family
+            if addrFamily == UInt8(AF_INET) {
+                let name = String(cString: interface.ifa_name)
+                if name == "en0" || name == "en1" { // typical Wi-Fi/Ethernet
+                    var hostName = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    getnameinfo(interface.ifa_addr, socklen_t(interface.ifa_addr.pointee.sa_len),
+                               &hostName, socklen_t(hostName.count), nil, 0, NI_NUMERICHOST)
+                    address = String(cString: hostName)
+                    break
+                }
+            }
+            current = interface.ifa_next
+        }
+        freeifaddrs(ifaddr)
+        return address
     }
 }

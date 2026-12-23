@@ -10,10 +10,24 @@ public partial class SettingsWindow : Window
 {
     private readonly SettingsStore _settings;
 
+    /// <summary>
+    /// AppState главного окна. SettingsWindow открывается с Owner = MainWindow,
+    /// поэтому берём состояние через Owner, а не через Window.GetWindow(this)
+    /// (тот возвращает само это окно).
+    /// </summary>
+    private AppState? MainAppState => (Owner as MainWindow)?.DataContext as AppState;
+
     public SettingsWindow()
     {
         InitializeComponent();
         _settings = SettingsStore.Shared;
+    }
+
+    /// <summary>
+    /// Загрузить настройки после того, как Owner установлен (вызывается из MainWindow).
+    /// </summary>
+    public void LoadSettingsAfterOwnerSet()
+    {
         LoadSettings();
     }
 
@@ -24,6 +38,22 @@ public partial class SettingsWindow : Window
         UnlimitedCheckBox.IsChecked = _settings.MaxHistoryEntries == 0;
         SyncEnabledCheckBox.IsChecked = _settings.SyncEnabled;
         AutoStartCheckBox.IsChecked = _settings.AutoStart;
+
+        // Локальный адрес этого устройства
+        LocalAddressTextBox.Text = MainAppState?.LocalAddress ?? "недоступно";
+    }
+
+    private void CopyLocalAddressButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Clipboard.SetText(LocalAddressTextBox.Text);
+            MessageBox.Show("Адрес скопирован в буфер обмена", "Готово", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch
+        {
+            MessageBox.Show("Не удалось скопировать адрес", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     private void UnlimitedCheckBox_Checked(object sender, RoutedEventArgs e)
@@ -41,7 +71,7 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private void ConnectButton_Click(object sender, RoutedEventArgs e)
+    private async void ConnectButton_Click(object sender, RoutedEventArgs e)
     {
         var address = ManualAddressTextBox.Text?.Trim() ?? string.Empty;
         if (string.IsNullOrEmpty(address))
@@ -58,11 +88,22 @@ public partial class SettingsWindow : Window
         }
 
         // Подключение к пиру
-        if (Window.GetWindow(this) is MainWindow mainWindow && mainWindow.DataContext is AppState appState)
+        if (MainAppState is AppState appState)
         {
-            // В реальном приложении здесь должен быть вызов SyncEngine.ConnectToPeerManuallyAsync
-            // Но SyncEngine приватен в AppState, поэтому добавим публичный метод
-            MessageBox.Show($"Подключение к {parts[0]}:{port}...\n\n(Функция в разработке)", "Подключение", MessageBoxButton.OK, MessageBoxImage.Information);
+            try
+            {
+                ConnectButton.IsEnabled = false;
+                await appState.ConnectToPeerManuallyAsync(parts[0], port);
+                MessageBox.Show($"Подключение к {parts[0]}:{port} выполнено", "Успех", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Не удалось подключиться: {ex.Message}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                ConnectButton.IsEnabled = true;
+            }
         }
     }
 
@@ -87,7 +128,7 @@ public partial class SettingsWindow : Window
         _settings.AutoStart = AutoStartCheckBox.IsChecked == true;
 
         // Применить переименование устройства
-        if (Window.GetWindow(this) is MainWindow mainWindow && mainWindow.DataContext is AppState appState)
+        if (MainAppState is AppState appState)
         {
             appState.ApplyDeviceNameChange();
             appState.ReloadHistory();

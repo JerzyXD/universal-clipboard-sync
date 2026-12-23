@@ -1,5 +1,4 @@
 import SwiftUI
-import AppKit
 
 /// Диалог настроек.
 struct SettingsView: View {
@@ -8,6 +7,7 @@ struct SettingsView: View {
     @State private var manualAddress: String = ""
     @State private var unlimitedHistory: Bool = false
     @State private var maxHistoryText: String = ""
+    @State private var showDevicesList = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -51,25 +51,6 @@ struct SettingsView: View {
 
                 Toggle("Синхронизация включена", isOn: appState.syncEnabledBinding)
 
-                // Адрес этого устройства (хост:порт) — для ручного подключения с других устройств.
-                if let address = appState.localAddress {
-                    HStack {
-                        Text("Адрес этого устройства")
-                        Spacer()
-                        Text(address)
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
-                        Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(address, forType: .string)
-                        } label: {
-                            Image(systemName: "doc.on.doc")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Скопировать адрес")
-                    }
-                }
-
                 HStack {
                     TextField("Ручное подключение (host:port)", text: $manualAddress)
                         .textFieldStyle(.roundedBorder)
@@ -78,34 +59,41 @@ struct SettingsView: View {
                     }
                 }
 
-                // Автообнаруженные устройства (mDNS) — с возможностью отключиться.
+                // Локальный адрес и список устройств
+                HStack {
+                    Text("Локальный адрес:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(appState.localAddress)
+                        .font(.system(.caption, design: .monospaced))
+                    Button("Копировать") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(appState.localAddress, forType: .string)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+
                 if !appState.peers.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Обнаруженные устройства (\(appState.peers.count))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        ForEach(appState.peers) { peer in
-                            HStack {
-                                Image(systemName: "desktopcomputer")
-                                    .foregroundStyle(.secondary)
-                                Text(peer.displayName)
-                                if peer.port > 0 {
+                    Button(showDevicesList ? "Скрыть устройства" : "Показать устройства (\(appState.peers.count))") {
+                        showDevicesList.toggle()
+                    }
+                    .font(.caption)
+
+                    if showDevicesList {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(appState.peers, id: \.deviceId) { peer in
+                                HStack {
+                                    Text(peer.displayName)
+                                        .font(.caption)
+                                    Spacer()
                                     Text("\(peer.host):\(peer.port)")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                }
-                                Spacer()
-                                Button {
-                                    appState.sync.disconnectPeer(deviceId: peer.deviceId)
-                                } label: {
-                                    Image(systemName: "xmark.circle")
+                                        .font(.system(.caption2, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                 }
-                                .buttonStyle(.borderless)
-                                .help("Отключиться от этого устройства")
                             }
                         }
+                        .padding(.leading)
                     }
                 }
             }
@@ -135,6 +123,12 @@ struct SettingsView: View {
             return
         }
         appState.statusMessage = "Подключение к \(parsed.host):\(parsed.port)…"
-        appState.sync.connectToPeerManually(host: parsed.host, port: parsed.port)
+        // Используем тот же механизм, что и для mDNS-пиров: WS-клиент.
+        syncEngineConnect(host: parsed.host, port: parsed.port)
+    }
+
+    private func syncEngineConnect(host: String, port: Int) {
+        // SyncEngine.connectToPeer приватен; добавляем публичный метод.
+        appState.sync.connectToPeerManually(host: host, port: port)
     }
 }
