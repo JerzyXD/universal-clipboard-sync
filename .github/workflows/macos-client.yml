@@ -1,0 +1,32 @@
+name: macOS Client Build
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'macos-client/**'
+      - '.github/workflows/macos-client.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'macos-client/**'
+      - '.github/workflows/macos-client.yml'
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Build macOS client
+      working-directory: macos-client
+      run: ./scripts/build-app.sh
+
+    - name: Upload macOS artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: macos-artifacts
+        path: |
+          macos-client/ClipShare.app
+          macos-client/ClipShare-*.dmg
+        retention-days: 7
