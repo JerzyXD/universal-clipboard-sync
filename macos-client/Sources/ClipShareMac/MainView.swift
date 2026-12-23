@@ -5,6 +5,7 @@ import AppKit
 struct MainView: View {
     @EnvironmentObject private var appState: AppState
     @State private var showSettings = false
+    @State private var showDevicesList = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -15,6 +16,13 @@ struct MainView: View {
                 Spacer()
                 LocalAddressBadge(address: appState.localAddress)
                 PeersIndicator(peers: appState.peers)
+                Button {
+                    showDevicesList = true
+                } label: {
+                    Image(systemName: "desktopcomputer")
+                }
+                .buttonStyle(.borderless)
+                .help("Доступные устройства")
                 Button {
                     showSettings = true
                 } label: {
@@ -87,6 +95,10 @@ struct MainView: View {
         .frame(minWidth: 560, minHeight: 420)
         .sheet(isPresented: $showSettings) {
             SettingsView()
+                .environmentObject(appState)
+        }
+        .sheet(isPresented: $showDevicesList) {
+            DevicesListView()
                 .environmentObject(appState)
         }
     }
