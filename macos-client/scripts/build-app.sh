@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 
 APP_NAME="ClipShare"
 BUNDLE_ID="com.clipshare.mac"
-VERSION="1.0"
+VERSION="1.0.1"
 
 echo "🔨 Building $APP_NAME v$VERSION..."
 
