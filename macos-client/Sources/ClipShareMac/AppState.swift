@@ -3,13 +3,15 @@ import Combine
 import AppKit
 import SwiftUI
 
-/// Глобальное состояние приложения: история,*piеры*, поиск.
+/// Глобальное состояние приложения: история, пиры, поиск.
 @MainActor
 final class AppState: ObservableObject {
     @Published var history: [ClipEntry] = []
     @Published var peers: [PeerInfo] = []
     @Published var searchText: String = ""
     @Published var statusMessage: String = ""
+    /// Адрес этого устройства ("хост:порт"), nil — если синхронизация выключена.
+    @Published var localAddress: String?
 
     let store: ClipHistoryStore
     let clipboard: ClipboardMonitor
@@ -42,6 +44,14 @@ final class AppState: ObservableObject {
         }
         sync.onError = { [weak self] message in
             Task { @MainActor in self?.statusMessage = message }
+        }
+        sync.onLocalEndpointChanged = { [weak self] endpoint in
+            Task { @MainActor in self?.localAddress = endpoint }
+        }
+        // Отдаём свою историю по запросу "historyRequest" от других устройств.
+        sync.historyProvider = { [weak self] in
+            guard let self else { return [] }
+            return self.store.history(limit: 500)
         }
 
         // Реагируем на смену настроек.

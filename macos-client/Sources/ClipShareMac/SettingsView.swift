@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// Диалог настроек.
 struct SettingsView: View {
@@ -50,11 +51,61 @@ struct SettingsView: View {
 
                 Toggle("Синхронизация включена", isOn: appState.syncEnabledBinding)
 
+                // Адрес этого устройства (хост:порт) — для ручного подключения с других устройств.
+                if let address = appState.localAddress {
+                    HStack {
+                        Text("Адрес этого устройства")
+                        Spacer()
+                        Text(address)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(address, forType: .string)
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Скопировать адрес")
+                    }
+                }
+
                 HStack {
                     TextField("Ручное подключение (host:port)", text: $manualAddress)
                         .textFieldStyle(.roundedBorder)
                     Button("Подключиться") {
                         connectManually()
+                    }
+                }
+
+                // Автообнаруженные устройства (mDNS) — с возможностью отключиться.
+                if !appState.peers.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Обнаруженные устройства (\(appState.peers.count))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(appState.peers) { peer in
+                            HStack {
+                                Image(systemName: "desktopcomputer")
+                                    .foregroundStyle(.secondary)
+                                Text(peer.displayName)
+                                if peer.port > 0 {
+                                    Text("\(peer.host):\(peer.port)")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                                Spacer()
+                                Button {
+                                    appState.sync.disconnectPeer(deviceId: peer.deviceId)
+                                } label: {
+                                    Image(systemName: "xmark.circle")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Отключиться от этого устройства")
+                            }
+                        }
                     }
                 }
             }
@@ -84,12 +135,6 @@ struct SettingsView: View {
             return
         }
         appState.statusMessage = "Подключение к \(parsed.host):\(parsed.port)…"
-        // Используем тот же механизм, что и для mDNS-пиров: WS-клиент.
-        syncEngineConnect(host: parsed.host, port: parsed.port)
-    }
-
-    private func syncEngineConnect(host: String, port: Int) {
-        // SyncEngine.connectToPeer приватен; добавляем публичный метод.
-        appState.sync.connectToPeerManually(host: host, port: port)
+        appState.sync.connectToPeerManually(host: parsed.host, port: parsed.port)
     }
 }
