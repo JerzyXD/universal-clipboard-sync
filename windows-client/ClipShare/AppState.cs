@@ -133,6 +133,13 @@ public class AppState : INotifyPropertyChanged
         {
             WpfApplication.Current?.Dispatcher.Invoke(() => StatusMessage = message);
         };
+
+        // Провайдер истории для ответа на historyRequest от пиров
+        _sync.HistoryProvider = () =>
+        {
+            var limit = _settings.MaxHistoryEntries > 0 ? _settings.MaxHistoryEntries : 200;
+            return _store.Search(string.Empty, limit);
+        };
     }
 
     public void Start()
@@ -202,6 +209,37 @@ public class AppState : INotifyPropertyChanged
         {
             _store.RenameDevice(_settings.DeviceId, trimmed);
             ReloadHistory();
+        }
+    }
+
+    /// <summary>
+    /// Применить изменение настройки «Синхронизация включена»
+    /// (вызывается из окна настроек после сохранения).
+    /// </summary>
+    public void ApplySyncEnabledChange()
+    {
+        if (_settings.SyncEnabled && _sync.ListenPort == 0)
+        {
+            _sync.Start();
+            StatusMessage = $"Синхронизация включена, порт {_sync.ListenPort}";
+        }
+        else if (!_settings.SyncEnabled && _sync.ListenPort > 0)
+        {
+            _sync.Stop();
+            StatusMessage = "Синхронизация выключена";
+        }
+    }
+
+    /// <summary>
+    /// Перезапустить синхронизацию (например, после смены порта).
+    /// </summary>
+    public void RestartSync()
+    {
+        _sync.Stop();
+        if (_settings.SyncEnabled)
+        {
+            _sync.Start();
+            StatusMessage = $"Синхронизация перезапущена, порт {_sync.ListenPort}";
         }
     }
 

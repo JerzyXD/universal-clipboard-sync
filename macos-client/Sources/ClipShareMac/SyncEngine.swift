@@ -1,33 +1,51 @@
 import Foundation
-import Network
-import CryptoKit
+
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// P2P-синхронизация буфера обмена через локальную сеть.
 ///
-/// Протокол полностью совместим с JVM-версией (Ktor + JmDNS):
-/// - mDNS: сервис `_clipshare._tcp.local`, TXT-ключи deviceId/deviceName/port
-/// - WebSocket: JSON-сообщения hello / entry / historyRequest / historyResponse
+/// Протокол (одинаковый на macOS и Windows, порт по умолчанию 8765):
+/// - UDP broadcast-обнаружение: периодические JSON-датаграммы
+///   {"type":"discover"|"hello", deviceId, deviceName, port} на 255.255.255.255:PORT
+/// - TCP канал данных: length-prefixed кадры (4 байта big-endian длина + UTF-8 JSON)
+///   сообщения hello / entry / historyRequest / historyResponse
 ///
-/// Реализовано на системных фреймворках: Network (NWListener/NWConnection
-/// + NetService/NetServiceBrowser) — без внешних зависимостей.
-final class SyncEngine: NSObject {
+/// Реализовано на BSD-сокетах (POSIX) — без внешних зависимостей.
+/// Старый стек (Network.framework + mDNS NetService) заменён этим протоколом.
+final class SyncEngine {
     /// Новые записи от других устройств.
     var onIncomingEntry: ((ClipEntry) -> Void)?
     /// Изменение списка обнаруженных пиров.
     var onPeersChanged: (([PeerInfo]) -> Void)?
     /// Ошибка инициализации (например, порт занят).
     var onError: ((String) -> Void)?
+    /// Провайдер последних записей истории (для ответа на historyRequest).
+    var historyProvider: (() -> [ClipEntry])?
+
+    private static let defaultPort = 8765
+    private static let maxMessageSize = 4 * 1024 * 1024 // 4 МБ на сообщение
+    private static let discoveryInterval: TimeInterval = 5
+    private static let peerTimeout: TimeInterval = 30
 
     private let settings: SettingsStore
-    private var listener: NWListener?
-    private var connections: [NWConnection] = []
-    private var mdnsService: NetService?
-    private var mdnsBrowser: NetServiceBrowser?
-    private var resolvedServices: [String: NetService] = [:]
-    private let resolvedServicesLock = NSLock()
     private let stateQueue = DispatchQueue(label: "com.clipshare.sync.state")
-    private var peers: [String: PeerInfo] = [:]
+
+    // Сокеты
+    private var udpFD: Int32 = -1
+    private var tcpFD: Int32 = -1
+    private var listenPort = 0
+
     private var running = false
+
+    // Пир: (инфо, время последнего подтверждения жизни)
+    private var peers: [String: (info: PeerInfo, lastSeen: Date)] = [:]
+
+    // TCP-соединения: исходящие по deviceId, входящие по "host:port"
+    private let connLock = NSLock()
+    private var outbound: [String: TCPConn] = [:]
+    private var inbound: [String: TCPConn] = [:]
 
     init(settings: SettingsStore) {
         self.settings = settings
@@ -38,35 +56,60 @@ final class SyncEngine: NSObject {
     // MARK: - Lifecycle
 
     func start() {
-        guard !running else { return }
-        running = true
-        startListener()
-        startMdnsDiscovery()
-        // mDNS-реклама запустится после того, как listener will в .ready
-        // (см. stateUpdateHandler в startListener)
+        stateQueue.sync {
+            guard !running else { return }
+            running = true
+        }
+
+        startUDPDiscovery()
+        startTCPListener()
+        startPeerPruneTimer()
     }
 
     func stop() {
-        running = false
         stateQueue.sync {
-            connections.forEach { $0.cancel() }
-            connections.removeAll()
+            guard running else { return }
+            running = false
+        }
+
+        connLock.lock()
+        let allConns = Array(outbound.values) + Array(inbound.values)
+        outbound.removeAll()
+        inbound.removeAll()
+        connLock.unlock()
+
+        for conn in allConns {
+            conn.close()
+        }
+
+        stateQueue.sync {
             peers.removeAll()
         }
-        outboundTasksLock.lock()
-        outboundTasks.values.forEach { $0.cancel() }
-        outboundTasks.removeAll()
-        outboundTasksLock.unlock()
-        mdnsBrowser?.stop()
-        mdnsBrowser = nil
-        mdnsService?.stop()
-        mdnsService = nil
-        resolvedServicesLock.lock()
-        resolvedServices.removeAll()
-        resolvedServicesLock.unlock()
-        listener?.cancel()
-        listener = nil
         publishPeers()
+
+        if udpFD >= 0 {
+            shutdown(udpFD, SHUT_RDWR)
+            close(udpFD)
+            udpFD = -1
+        }
+        if tcpFD >= 0 {
+            shutdown(tcpFD, SHUT_RDWR)
+            close(tcpFD)
+            tcpFD = -1
+        }
+        listenPort = 0
+    }
+
+    /// Порт, на котором это устройство слушает (0 если не запущен).
+    var currentListenPort: Int {
+        stateQueue.sync { listenPort }
+    }
+
+    /// Локальный адрес этого устройства (host:port) для ручного подключения.
+    var localAddress: String {
+        let port = currentListenPort
+        guard port > 0 else { return "сервер не запущен" }
+        return "\(Self.localIPAddress()):\(port)"
     }
 
     // MARK: - Broadcasting
@@ -78,13 +121,7 @@ final class SyncEngine: NSObject {
                                   deviceId: settings.deviceId,
                                   deviceName: settings.deviceName,
                                   entry: entry)
-        guard let data = try? JSONEncoder().encode(message) else { return }
-        let text = String(decoding: data, as: UTF8.self)
-        stateQueue.sync {
-            for connection in connections {
-                send(text, on: connection)
-            }
-        }
+        broadcastRaw(message)
     }
 
     /// Запросить историю у всех подключённых устройств.
@@ -93,254 +130,300 @@ final class SyncEngine: NSObject {
         let message = SyncMessage(type: "historyRequest",
                                   deviceId: settings.deviceId,
                                   deviceName: settings.deviceName)
+        broadcastRaw(message)
+    }
+
+    private func broadcastRaw(_ message: SyncMessage) {
         guard let data = try? JSONEncoder().encode(message) else { return }
-        let text = String(decoding: data, as: UTF8.self)
-        stateQueue.sync {
-            for connection in connections {
-                send(text, on: connection)
-            }
+
+        connLock.lock()
+        let conns = Array(outbound.values) + Array(inbound.values)
+        connLock.unlock()
+
+        for conn in conns {
+            conn.send(data)
         }
     }
 
-    // MARK: - WebSocket server (Network.framework)
+    // MARK: - UDP broadcast discovery
 
-    private func startListener() {
-        do {
-            let parameters = NWParameters.tcp
-            parameters.allowLocalEndpointReuse = true
-            // Accept any local connection; WS handshake проверяется в коде.
-            listener = try NWListener(using: parameters, on: .any)
-            listener?.newConnectionHandler = { [weak self] connection in
-                self?.handleIncoming(connection)
+    private func startUDPDiscovery() {
+        let port = Self.resolvedPort(settings.listenPort)
+
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else {
+            onError?("Не удалось создать UDP-сокет: \(String(cString: strerror(errno)))")
+            return
+        }
+
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                   socklen_t(MemoryLayout<Int32>.size))
+
+        var bcast: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &bcast,
+                   socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = INADDR_ANY
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
-            listener?.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
-                switch state {
-                case .ready:
-                    if let port = self.listener?.port?.rawValue {
-                        NSLog("[ClipShare] WebSocket server listening on port \(port)")
-                        // Порт известен — запускаем mDNS-рекламу.
-                        self.startMdnsAdvertising()
-                    }
-                case .failed(let error):
-                    NSLog("[ClipShare] listener failed: \(error)")
-                    self.onError?("Сервер синхронизации: \(error.localizedDescription)")
-                default:
-                    break
-                }
-            }
-            listener?.start(queue: DispatchQueue(label: "com.clipshare.listener"))
-        } catch {
-            onError?("Не удалось запустить сервер: \(error.localizedDescription)")
+        }
+        guard bindResult == 0 else {
+            let err = String(cString: strerror(errno))
+            close(fd)
+            onError?("UDP-порт \(port) занят: \(err)")
+            return
+        }
+
+        udpFD = fd
+        stateQueue.sync { listenPort = port }
+
+        // Приём датаграмм
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.udpReceiveLoop(fd)
+        }
+        // Периодическое объявление
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.udpAnnounceLoop(fd, port: port)
         }
     }
 
-    private func handleIncoming(_ connection: NWConnection) {
-        connection.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .ready:
-                self?.registerConnection(connection)
-                self?.receiveLoop(connection, buffer: Data())
-            case .failed, .cancelled:
-                self?.removeConnection(connection)
-            default:
-                break
-            }
-        }
-        connection.start(queue: DispatchQueue(label: "com.clipshare.conn"))
-    }
+    private func udpReceiveLoop(_ fd: Int32) {
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        var from = sockaddr_in()
+        var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
 
-    private func registerConnection(_ connection: NWConnection) {
-        stateQueue.sync { connections.append(connection) }
-    }
-
-    private func removeConnection(_ connection: NWConnection) {
-        stateQueue.sync {
-            connections.removeAll { $0 === connection }
-        }
-    }
-
-    /// Читает WS-кадры, обрабатывает handshake и сообщения.
-    private func receiveLoop(_ connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, isComplete, error in
-            guard let self, self.running else {
-                connection.cancel()
-                return
-            }
-            if let error {
-                NSLog("[ClipShare] connection error: \(error)")
-                self.removeConnection(connection)
-                connection.cancel()
-                return
-            }
-            var acc = buffer
-            if let data { acc.append(data) }
-
-            if isComplete {
-                self.removeConnection(connection)
-                connection.cancel()
-                return
-            }
-
-            self.processFrames(acc, connection: connection) { remaining in
-                self.receiveLoop(connection, buffer: remaining)
-            }
-        }
-    }
-
-    /// Разбирает буфер как поток WS-кадров; вызывает completion с остатком.
-    /// Поддерживает фрагментированные сообщения (RFC 6455 секции 5.4, 5.5).
-    private func processFrames(_ buffer: Data, connection: NWConnection, completion: @escaping (Data) -> Void) {
-        let data = buffer
-        var offset = 0
-        var fragmentBuffer = Data()
-        var fragmentOpcode: UInt8 = 0x1
-
-        func nextFrame() -> (opcode: UInt8, payload: Data, final: Bool)? {
-            guard data.count - offset >= 2 else { return nil }
-            let b0 = data[data.startIndex + offset]
-            let b1 = data[data.startIndex + offset + 1]
-            let final = (b0 & 0x80) != 0
-            let opcode = b0 & 0x0F
-            let masked = (b1 & 0x80) != 0
-            var length = Int(b1 & 0x7F)
-            offset += 2
-
-            if length == 126 {
-                guard data.count - offset >= 2 else { return nil }
-                length = Int(data[data.startIndex + offset]) << 8 | Int(data[data.startIndex + offset + 1])
-                offset += 2
-            } else if length == 127 {
-                guard data.count - offset >= 8 else { return nil }
-                length = 0
-                for i in 0..<8 {
-                    length = length << 8 | Int(data[data.startIndex + offset + i])
-                }
-                offset += 8
-            }
-
-            var maskKey = [UInt8](repeating: 0, count: 4)
-            if masked {
-                guard data.count - offset >= 4 else { return nil }
-                for i in 0..<4 { maskKey[i] = data[data.startIndex + offset + i] }
-                offset += 4
-            }
-
-            guard data.count - offset >= length else { return nil }
-            var payload = Data(data[data.startIndex + offset ..< data.startIndex + offset + length])
-            offset += length
-            if masked {
-                for i in 0..<payload.count {
-                    payload[payload.startIndex + i] ^= maskKey[i % 4]
-                }
-            }
-            return (opcode, payload, final)
-        }
-
-        while let frame = nextFrame() {
-            switch frame.opcode {
-            case 0x0: // continuation
-                fragmentBuffer.append(frame.payload)
-                if frame.final {
-                    // Завершили фрагментированное сообщение
-                    if let message = String(data: fragmentBuffer, encoding: .utf8) {
-                        self.handleMessage(message, from: connection)
-                    }
-                    fragmentBuffer = Data()
-                    fragmentOpcode = 0x1
-                }
-            case 0x1: // text
-                if !frame.final {
-                    // Начало фрагментированного сообщения
-                    fragmentOpcode = frame.opcode
-                    fragmentBuffer = frame.payload
-                } else {
-                    if let message = String(data: frame.payload, encoding: .utf8) {
-                        self.handleMessage(message, from: connection)
+        while isRunning {
+            let received = buffer.withUnsafeMutableBytes { raw -> ssize_t in
+                withUnsafeMutablePointer(to: &from) { fromPtr in
+                    fromPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        recvfrom(fd, raw.baseAddress, raw.count, 0, saPtr, &fromLen)
                     }
                 }
-            case 0x8: // close
-                connection.cancel()
-                removeConnection(connection)
-                completion(Data(data.suffix(from: data.startIndex + offset)))
-                return
-            case 0x9: // ping -> pong
-                sendFrame(opcode: 0xA, payload: frame.payload, on: connection)
-            case 0xA: // pong
-                break
-            default:
-                break
+            }
+            if received <= 0 {
+                if !isRunning { break }
+                // Временная ошибка — подождём и продолжим
+                Thread.sleep(forTimeInterval: 0.2)
+                continue
+            }
+
+            let data = Data(buffer[0..<received])
+            let sender = from
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.handleDiscoveryDatagram(data, from: sender)
             }
         }
-        completion(Data(data.suffix(from: data.startIndex + offset)))
     }
 
-    /// Отправляет текстовый WS-кадр (без маски — как того требует RFC 6455
-    /// для сервера; клиентские фреймы маскируются клиентом).
-    private func send(_ text: String, on connection: NWConnection) {
-        sendFrame(opcode: 0x1, payload: Data(text.utf8), on: connection)
-    }
+    private func udpAnnounceLoop(_ fd: Int32, port: Int) {
+        let message = SyncMessage(type: "discover",
+                                  deviceId: settings.deviceId,
+                                  deviceName: settings.deviceName,
+                                  port: port)
+        guard let data = try? JSONEncoder().encode(message) else { return }
 
-    private func sendFrame(opcode: UInt8, payload: Data, on connection: NWConnection) {
-        var header = Data()
-        header.append(0x80 | opcode) // FIN + opcode
-        let length = payload.count
-        if length < 126 {
-            header.append(UInt8(length))
-        } else if length < 65536 {
-            header.append(126)
-            header.append(UInt8(length >> 8))
-            header.append(UInt8(length & 0xFF))
-        } else {
-            header.append(127)
-            for i in (0..<8).reversed() {
-                header.append(UInt8((length >> (8 * i)) & 0xFF))
+        while isRunning {
+            for endpoint in Self.broadcastEndpoints(port: port) {
+                Self.sendUDP(fd, data: data, to: endpoint)
             }
+            Thread.sleep(forTimeInterval: Self.discoveryInterval)
         }
-        var frame = header
-        frame.append(payload)
-        connection.send(content: frame, completion: .contentProcessed { _ in })
     }
 
-    // MARK: - Protocol messages
+    private func handleDiscoveryDatagram(_ data: Data, from sender: sockaddr_in) {
+        guard isRunning else { return }
+        guard let message = try? JSONDecoder().decode(SyncMessage.self, from: data) else { return }
+        guard !message.deviceId.isEmpty, message.deviceId != settings.deviceId else { return }
 
-    private func handleMessage(_ raw: String, from connection: NWConnection?) {
-        guard let data = raw.data(using: .utf8),
-              let msg = try? JSONDecoder().decode(SyncMessage.self, from: data)
-        else { return }
+        // Реальный адрес отправителя — из sockaddr датаграммы.
+        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        var senderAddr = sender
+        var host = "unknown"
+        if inet_ntop(AF_INET, &senderAddr.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
+            host = String(cString: buffer)
+        }
+        let port = message.port > 0 ? message.port : Self.resolvedPort(settings.listenPort)
 
-        switch msg.type {
-        case "hello":
-            guard msg.deviceId != settings.deviceId, !msg.deviceId.isEmpty else { return }
-            let peer = PeerInfo(deviceId: msg.deviceId,
-                                displayName: msg.deviceName.isEmpty ? msg.deviceId : msg.deviceName,
-                                host: "remote",
-                                port: 0)
-            addPeer(peer)
-            // Ответное приветствие, чтобы удалённая сторона узнала нас.
+        switch message.type.lowercased() {
+        case "discover":
+            // Чужой discover — отвечаем своим hello в unicast на адрес отправителя
+            // и подключаемся к его TCP-порту.
+            touchPeer(message.deviceId, name: message.deviceName, host: host, port: port)
             let reply = SyncMessage(type: "hello",
                                     deviceId: settings.deviceId,
-                                    deviceName: settings.deviceName)
-            if let connection {
-                send(String(decoding: try! JSONEncoder().encode(reply), as: UTF8.self), on: connection)
+                                    deviceName: settings.deviceName,
+                                    port: Self.resolvedPort(settings.listenPort))
+            if let replyData = try? JSONEncoder().encode(reply) {
+                let fd = currentUDPFD
+                if fd >= 0 {
+                    Self.sendUDP(fd, data: replyData, to: sender)
+                }
             }
+            ensureOutbound(deviceId: message.deviceId, host: host, port: port)
+
+        case "hello":
+            // Пир подтвердил своё существование — обновляем и подключаемся.
+            touchPeer(message.deviceId, name: message.deviceName, host: host, port: port)
+            ensureOutbound(deviceId: message.deviceId, host: host, port: port)
+
+        default:
+            break
+        }
+    }
+
+    private var currentUDPFD: Int32 {
+        stateQueue.sync { udpFD }
+    }
+
+    // MARK: - TCP data channel
+
+    private func startTCPListener() {
+        let port = Self.resolvedPort(settings.listenPort)
+
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else {
+            onError?("Не удалось создать TCP-сокет: \(String(cString: strerror(errno)))")
+            return
+        }
+
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                   socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = INADDR_ANY
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            let err = String(cString: strerror(errno))
+            close(fd)
+            onError?("TCP-порт \(port) занят: \(err)")
+            return
+        }
+
+        guard listen(fd, 16) == 0 else {
+            let err = String(cString: strerror(errno))
+            close(fd)
+            onError?("Не удалось слушать TCP-порт \(port): \(err)")
+            return
+        }
+
+        tcpFD = fd
+        stateQueue.sync { listenPort = port }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.acceptLoop(fd)
+        }
+    }
+
+    private func acceptLoop(_ listenFD: Int32) {
+        while isRunning {
+            var addr = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let fd = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    accept(listenFD, saPtr, &len)
+                }
+            }
+            if fd < 0 {
+                if !isRunning { break }
+                Thread.sleep(forTimeInterval: 0.2)
+                continue
+            }
+
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.handleInboundConnection(fd)
+            }
+        }
+    }
+
+    private func handleInboundConnection(_ fd: Int32) {
+        let conn = TCPConn(fd: fd)
+        let key = Self.endpointKey(fd)
+
+        connLock.lock()
+        guard isRunning else {
+            connLock.unlock()
+            conn.close()
+            return
+        }
+        inbound[key] = conn
+        connLock.unlock()
+
+        // Приветствие, чтобы удалённая сторона узнала нас
+        let hello = SyncMessage(type: "hello",
+                                deviceId: settings.deviceId,
+                                deviceName: settings.deviceName,
+                                port: Self.resolvedPort(settings.listenPort))
+        if let data = try? JSONEncoder().encode(hello) {
+            conn.send(data)
+        }
+
+        receiveLoop(conn)
+
+        connLock.lock()
+        inbound.removeValue(forKey: key)
+        connLock.unlock()
+        conn.close()
+    }
+
+    private func receiveLoop(_ conn: TCPConn) {
+        let (host, port) = Self.endpointAddress(conn.fd)
+
+        while isRunning {
+            guard let header = conn.readExact(4) else { break }
+            let length = header.reduce(Int32(0)) { ($0 << 8) | Int32($1) }
+            guard length > 0, length <= Int32(Self.maxMessageSize) else { break }
+
+            guard let payload = conn.readExact(Int(length)) else { break }
+            processMessage(payload, remoteHost: host, remotePort: port)
+        }
+    }
+
+    private func processMessage(_ payload: Data, remoteHost: String, remotePort: Int) {
+        guard isRunning else { return }
+        guard let message = try? JSONDecoder().decode(SyncMessage.self, from: payload) else { return }
+
+        switch message.type.lowercased() {
+        case "hello":
+            if !message.deviceId.isEmpty, message.deviceId != settings.deviceId {
+                // Пир подтвердил TCP-соединение — обновляем lastSeen и адрес.
+                touchPeer(message.deviceId, name: message.deviceName,
+                          host: remoteHost, port: remotePort)
+            }
+
         case "entry":
-            if let entry = msg.entry {
+            if let entry = message.entry {
                 emitIncoming(entry)
             }
-        case "historyRequest":
-            // Пир запросил историю — отправляем свою ( как в JVM-версии:
-            // полноценная история подключается через провайдер ).
+
+        case "historyrequest":
+            // Пир запросил историю — отвечаем своим historyResponse.
+            let entries = historyProvider?() ?? []
             let reply = SyncMessage(type: "historyResponse",
                                     deviceId: settings.deviceId,
-                                    deviceName: settings.deviceName)
-            if let connection {
-                send(String(decoding: try! JSONEncoder().encode(reply), as: UTF8.self), on: connection)
-            }
-        case "historyResponse":
-            for entry in msg.entries {
+                                    deviceName: settings.deviceName,
+                                    entries: entries)
+            broadcastRaw(reply)
+
+        case "historyresponse":
+            for entry in message.entries {
                 emitIncoming(entry)
             }
+
         default:
             break
         }
@@ -351,197 +434,376 @@ final class SyncEngine: NSObject {
         onIncomingEntry?(entry)
     }
 
+    // MARK: - Outbound TCP connections
+
+    /// Ручное подключение к пиру по host:port (fallback, если broadcast не работает).
+    func connectToPeerManually(host: String, port: Int) {
+        let deviceId = "manual-\(host):\(port)"
+        touchPeer(deviceId, name: "\(host):\(port)", host: host, port: port)
+        ensureOutbound(deviceId: deviceId, host: host, port: port)
+    }
+
+    /// Подключиться к пиру с экспоненциальным backoff (1с → 30с), пока работает движок.
+    private func ensureOutbound(deviceId: String, host: String, port: Int) {
+        guard isRunning else { return }
+
+        connLock.lock()
+        guard outbound[deviceId] == nil else {
+            connLock.unlock()
+            return
+        }
+        connLock.unlock()
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.outboundRetryLoop(deviceId: deviceId, host: host, port: port)
+        }
+    }
+
+    private func outboundRetryLoop(deviceId: String, host: String, port: Int) {
+        var attempt = 0
+        while isRunning {
+            do {
+                try outboundConnect(deviceId: deviceId, host: host, port: port)
+                return // успех — цикл завершён
+            } catch {
+                attempt += 1
+                let delay = min(30.0, pow(2.0, Double(min(attempt, 5))))
+                Thread.sleep(forTimeInterval: delay)
+            }
+        }
+    }
+
+    private func outboundConnect(deviceId: String, host: String, port: Int) throws {
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else {
+            throw PosixErr(errno)
+        }
+
+        var addr = Self.sockaddrIn(host: host, port: port)
+        let connectResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connectResult == 0 else {
+            let err = errno
+            close(fd)
+            throw PosixErr(err)
+        }
+
+        var noDelay: Int32 = 1
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay,
+                   socklen_t(MemoryLayout<Int32>.size))
+
+        let conn = TCPConn(fd: fd)
+
+        connLock.lock()
+        guard isRunning else {
+            connLock.unlock()
+            conn.close()
+            return
+        }
+        // Если параллельно появилось другое соединение — старое закрываем
+        outbound[deviceId]?.close()
+        outbound[deviceId] = conn
+        connLock.unlock()
+
+        // Приветствие + запрос истории
+        let hello = SyncMessage(type: "hello",
+                                deviceId: settings.deviceId,
+                                deviceName: settings.deviceName,
+                                port: Self.resolvedPort(settings.listenPort))
+        if let data = try? JSONEncoder().encode(hello) {
+            conn.send(data)
+        }
+        let historyRequest = SyncMessage(type: "historyRequest",
+                                         deviceId: settings.deviceId,
+                                         deviceName: settings.deviceName)
+        if let data = try? JSONEncoder().encode(historyRequest) {
+            conn.send(data)
+        }
+
+        receiveLoop(conn)
+
+        connLock.lock()
+        if outbound[deviceId] === conn {
+            outbound.removeValue(forKey: deviceId)
+        }
+        connLock.unlock()
+        conn.close()
+    }
+
     // MARK: - Peers
 
-    private func addPeer(_ peer: PeerInfo) {
-        stateQueue.sync { peers[peer.deviceId] = peer }
+    private func touchPeer(_ deviceId: String, name: String, host: String, port: Int) {
+        let info = PeerInfo(deviceId: deviceId,
+                            displayName: name.isEmpty ? deviceId : name,
+                            host: host,
+                            port: port)
+        stateQueue.sync {
+            peers[deviceId] = (info, Date())
+        }
         publishPeers()
     }
 
-    private func removePeer(deviceId: String) {
-        stateQueue.sync { peers.removeValue(forKey: deviceId) }
-        publishPeers()
+    private func startPeerPruneTimer() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            while let self, self.isRunning {
+                Thread.sleep(forTimeInterval: 5)
+                guard self.isRunning else { break }
+
+                let now = Date()
+                var removed = false
+                self.stateQueue.sync {
+                    for (id, entry) in self.peers {
+                        if now.timeIntervalSince(entry.lastSeen) > Self.peerTimeout {
+                            self.peers.removeValue(forKey: id)
+                            removed = true
+                        }
+                    }
+                }
+                if removed {
+                    self.publishPeers()
+                }
+            }
+        }
     }
 
     private func publishPeers() {
-        let list = stateQueue.sync { Array(peers.values) }
+        let list = stateQueue.sync { Array(peers.values.map { $0.info }) }
         DispatchQueue.main.async { [weak self] in
-            guard self?.running == true else { return }
-            self?.onPeersChanged?(list)
+            guard let self, self.isRunning else { return }
+            self.onPeersChanged?(list)
         }
     }
 
-    // MARK: - mDNS
+    // MARK: - Socket helpers
 
-    private var outboundTasks: [String: URLSessionWebSocketTask] = [:]
-    private let outboundQueue = DispatchQueue(label: "com.clipshare.outbound")
-    private let outboundTasksLock = NSLock()
+    private var isRunning: Bool {
+        stateQueue.sync { running }
+    }
 
-    private func connectToPeer(_ peer: PeerInfo) {
-        outboundTasksLock.lock()
-        guard outboundTasks[peer.deviceId] == nil else {
-            outboundTasksLock.unlock()
-            return
+    private static func resolvedPort(_ configured: Int) -> Int {
+        configured > 0 && configured <= 65535 ? configured : defaultPort
+    }
+
+    private static func sockaddrIn(host: String, port: Int) -> sockaddr_in {
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+
+        // Разрешаем host в IPv4-адрес (inet_addr: supports numeric + hostname)
+        let resolvedIP = inet_addr(host)
+        if resolvedIP != in_addr_t(0xFFFFFFFF) {
+            addr.sin_addr.s_addr = resolvedIP
+        } else {
+            addr.sin_addr.s_addr = INADDR_ANY
         }
-        let task = makeWebSocketTask(host: peer.host, port: peer.port)
-        outboundTasks[peer.deviceId] = task
-        outboundTasksLock.unlock()
-        runOutbound(task, peer: peer)
+        return addr
     }
 
-    /// Ручное подключение к пиру по host:port (fallback, если mDNS не работает).
-    /// Аналог `connectTo(address:)` в JVM-версии.
-    func connectToPeerManually(host: String, port: Int) {
-        let peer = PeerInfo(deviceId: "manual-\(host):\(port)",
-                            displayName: "\(host):\(port)",
-                            host: host,
-                            port: port)
-        addPeer(peer)
-        connectToPeer(peer)
-    }
-
-    private func startMdnsAdvertising() {
-        guard running else { return }
-        guard let port = listener?.port?.rawValue else {
-            NSLog("[ClipShare] mDNS advertising skipped: listener port not ready")
-            return
+    private static func sendUDP(_ fd: Int32, data: Data, to addr: sockaddr_in) {
+        var dest = addr
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            _ = withUnsafePointer(to: &dest) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    sendto(fd, base, data.count, 0, saPtr,
+                          socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
         }
-        NSLog("[ClipShare] Starting mDNS advertising on port \(port)")
-        let service = NetService(domain: "local.",
-                                 type: "_clipshare._tcp.",
-                                 name: "ClipShare-\(settings.deviceId)",
-                                 port: Int32(port))
-        // TXT record — это Data (серилизованный словарь).
-        let txtDict: [String: Data] = [
-            "deviceId": Data(settings.deviceId.utf8),
-            "deviceName": Data(settings.deviceName.utf8),
-            "port": Data("\(port)".utf8),
-        ]
-        _ = service.setTXTRecord(NetService.data(fromTXTRecord: txtDict))
-        mdnsService = service
-        service.publish(options: [])
     }
 
-    private func startMdnsDiscovery() {
-        let browser = NetServiceBrowser()
-        browser.delegate = self
-        browser.searchForServices(ofType: "_clipshare._tcp.", inDomain: "local.")
-        mdnsBrowser = browser
+    /// Broadcast-адреса: 255.255.255.255 + directed broadcast каждой активной
+    /// IPv4-подсети (чтобы работало за разными масками).
+    private static func broadcastEndpoints(port: Int) -> [sockaddr_in] {
+        var endpoints = [sockaddrIn(host: "255.255.255.255", port: port)]
+
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return endpoints }
+        defer { freeifaddrs(ifaddr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            defer { ptr = current.pointee.ifa_next }
+
+            guard let addrPtr = current.pointee.ifa_addr,
+                  addrPtr.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+
+            let sockaddr = addrPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0 }
+            let ip = sockaddr.pointee.sin_addr
+            guard let netPtr = current.pointee.ifa_netmask else { continue }
+            let mask = netPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0 }
+
+            var bcast = in_addr()
+            withUnsafeBytes(of: ip) { ipBytes in
+                var result: UInt32 = 0
+                for i in 0..<4 {
+                    result = (result << 8) | UInt32(ipBytes[i])
+                }
+                var maskValue: UInt32 = 0
+                withUnsafeBytes(of: mask.pointee.sin_addr) { maskBytes in
+                    for i in 0..<4 {
+                        maskValue = (maskValue << 8) | UInt32(maskBytes[i])
+                    }
+                }
+                let broadcastValue = result | ~maskValue
+                withUnsafeMutableBytes(of: &bcast) { outBytes in
+                    for i in 0..<4 {
+                        outBytes[i] = UInt8((broadcastValue >> (8 * (3 - i))) & 0xFF)
+                    }
+                }
+            }
+
+            var endpoint = sockaddrIn(host: "0.0.0.0", port: port)
+            endpoint.sin_addr = bcast
+            endpoints.append(endpoint)
+        }
+        return endpoints
+    }
+
+    private static func endpointKey(_ fd: Int32) -> String {
+        let (host, port) = endpointAddress(fd)
+        return "\(host):\(port)"
+    }
+
+    private static func endpointAddress(_ fd: Int32) -> (String, Int) {
+        var addr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        var host = "unknown"
+        var port = 0
+
+        let result = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                getpeername(fd, saPtr, &len)
+            }
+        }
+        if result == 0 {
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            if inet_ntop(AF_INET, &addr.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
+                host = String(cString: buffer)
+            }
+            port = Int(UInt16(bigEndian: addr.sin_port))
+        }
+        return (host, port)
+    }
+
+    private static func localIPAddress() -> String {
+        var address = "127.0.0.1"
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0 else { return address }
+        defer { freeifaddrs(ifaddr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = ifaddr
+        while let current = ptr {
+            defer { ptr = current.pointee.ifa_next }
+
+            guard let addrPtr = current.pointee.ifa_addr,
+                  addrPtr.pointee.sa_family == sa_family_t(AF_INET),
+                  let namePtr = current.pointee.ifa_name else { continue }
+
+            let name = String(cString: namePtr)
+            guard !name.hasPrefix("lo") else { continue } // пропускаем loopback
+
+            let sockaddr = addrPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0 }
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            if inet_ntop(AF_INET, &sockaddr.pointee.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
+                let ip = String(cString: buffer)
+                if ip != "127.0.0.1" {
+                    address = ip
+                    break
+                }
+            }
+        }
+        return address
     }
 }
 
-extension SyncEngine: NetServiceBrowserDelegate, NetServiceDelegate {
-    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
-        service.delegate = self
-        resolvedServicesLock.lock()
-        resolvedServices[service.name] = service
-        resolvedServicesLock.unlock()
-        service.resolve(withTimeout: 5.0)
+// MARK: - PosixErr
+
+/// Ошибка POSIX-кода с человекочитаемым сообщением.
+private struct PosixErr: Error {
+    let code: Int32
+    init(_ code: Int32) { self.code = code }
+    var message: String { String(cString: strerror(code)) }
+}
+
+// MARK: - TCPConn
+
+/// Тонкая обёртка над TCP-сокета: сериализует записи (NSLock)
+/// и предоставляет readExact для length-prefixed кадров.
+private final class TCPConn {
+    let fd: Int32
+    private let writeLock = NSLock()
+    private var closed = false
+
+    init(fd: Int32) {
+        self.fd = fd
     }
 
-    func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
-        NSLog("[ClipShare] mDNS search failed: \(errorDict)")
-    }
+    func send(_ payload: Data) {
+        writeLock.lock()
+        defer { writeLock.unlock() }
 
-    func netServiceDidResolveAddress(_ sender: NetService) {
-        guard running else { return }
-        guard let txtData = sender.txtRecordData(), !txtData.isEmpty else { return }
-        let txtDict = NetService.dictionary(fromTXTRecord: txtData)
-        var values: [String: String] = [:]
-        for (key, value) in txtDict {
-            values[key] = String(decoding: value, as: UTF8.self)
-        }
-        guard let id = values["deviceId"], id != settings.deviceId else { return }
-        let name = values["deviceName"] ?? id
-        let port = Int(values["port"] ?? "") ?? Int(sender.port)
-        let host = sender.addresses?.compactMap { data -> String? in
-            guard let addr = sockaddrToHostString(data) else { return nil }
-            return addr
-        }.first ?? "unknown"
+        guard !closed else { return }
 
-        let peer = PeerInfo(deviceId: id, displayName: name, host: host, port: port)
-        addPeer(peer)
-        connectToPeer(peer)
-    }
+        var header = [UInt8](repeating: 0, count: 4)
+        let length = UInt32(payload.count)
+        header[0] = UInt8((length >> 24) & 0xFF)
+        header[1] = UInt8((length >> 16) & 0xFF)
+        header[2] = UInt8((length >> 8) & 0xFF)
+        header[3] = UInt8(length & 0xFF)
 
-    func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
-        NSLog("[ClipShare] mDNS resolve failed: \(errorDict)")
-    }
+        var all = header
+        all.append(contentsOf: payload)
 
-    func netServiceDidStop(_ sender: NetService) {
-        resolvedServicesLock.lock()
-        resolvedServices.removeValue(forKey: sender.name)
-        resolvedServicesLock.unlock()
-        if let txtData = sender.txtRecordData() {
-            let txtDict = NetService.dictionary(fromTXTRecord: txtData)
-            if let idData = txtDict["deviceId"] {
-                let id = String(decoding: idData, as: UTF8.self)
-                removePeer(deviceId: id)
+        let ok = all.withUnsafeBytes { raw in
+            guard var base = raw.baseAddress else { return false }
+            var remaining = all.count
+            while remaining > 0 {
+                let written = write(fd, base, remaining)
+                if written <= 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                base = base.advanced(by: written)
+                remaining -= written
             }
+            return true
+        }
+
+        if !ok {
+            close()
         }
     }
 
-    private func sockaddrToHostString(_ data: Data) -> String? {
-        guard data.count >= MemoryLayout<sockaddr_in>.size else { return nil }
-        var addr = data.withUnsafeBytes { raw -> sockaddr_in in
-            raw.load(as: sockaddr_in.self)
-        }
-        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        guard inet_ntop(AF_INET, &addr.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
-            return nil
-        }
-        return String(cString: buffer)
-    }
-
-    // MARK: - Outbound WebSocket client helpers
-
-    private func makeWebSocketTask(host: String, port: Int) -> URLSessionWebSocketTask {
-        var components = URLComponents()
-        components.scheme = "ws"
-        components.host = host
-        components.port = port
-        components.path = "/sync"
-        let url = components.url!
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 10
-        let session = URLSession(configuration: config)
-        return session.webSocketTask(with: url)
-    }
-
-    /// Рекурсивный цикл с экспоненциальным backoff (1с → 30с), как в JVM-версии.
-    private func runOutbound(_ task: URLSessionWebSocketTask, peer: PeerInfo, backoff: TimeInterval = 1) {
-        guard running else { task.cancel(); return }
-        task.resume()
-
-        // Приветствие + запрос истории при каждом (пере)подключении.
-        sendJSON(SyncMessage(type: "hello", deviceId: settings.deviceId, deviceName: settings.deviceName), task: task)
-        sendJSON(SyncMessage(type: "historyRequest", deviceId: settings.deviceId, deviceName: settings.deviceName), task: task)
-
-        task.receive { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .success(let message):
-                if case .string(let text) = message {
-                    self.handleMessage(text, from: nil)
-                }
-                self.runOutbound(task, peer: peer)
-            case .failure:
-                outboundTasksLock.lock()
-                if outboundTasks[peer.deviceId] === task {
-                    outboundTasks.removeValue(forKey: peer.deviceId)
-                }
-                outboundTasksLock.unlock()
-                // Переподключение с задержкой (до 30с).
-                let delay = min(backoff * 2, 30)
-                DispatchQueue.global().asyncAfter(deadline: .now() + backoff) {
-                    self.runOutbound(self.makeWebSocketTask(host: peer.host, port: peer.port), peer: peer, backoff: delay)
-                }
+    /// Прочитать ровно count байт или вернуть nil (соединение закрыто/ошибка).
+    func readExact(_ count: Int) -> Data? {
+        var buffer = [UInt8](repeating: 0, count: count)
+        var offset = 0
+        while offset < count {
+            let read = buffer.withUnsafeMutableBytes { raw -> ssize_t in
+                guard let base = raw.baseAddress else { return -1 }
+                return recv(fd, base.advanced(by: offset), count - offset, 0)
             }
+            if read <= 0 {
+                if read < 0, errno == EINTR { continue }
+                return nil
+            }
+            offset += read
         }
+        return Data(buffer)
     }
 
-    private func sendJSON(_ message: SyncMessage, task: URLSessionWebSocketTask) {
-        guard let data = try? JSONEncoder().encode(message) else { return }
-        task.send(.string(String(decoding: data, as: UTF8.self))) { _ in }
+    func close() {
+        writeLock.lock()
+        if !closed {
+            closed = true
+            // shutdown разблокирует блокирующие recv в readExact
+            shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+        writeLock.unlock()
     }
 }

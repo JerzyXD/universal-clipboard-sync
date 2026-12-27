@@ -6,7 +6,7 @@
 
 - **Язык**: Swift 5.9+ (максимально нативный для macOS)
 - **UI**: SwiftUI (современный, декларативный)
-- **Сеть**: Network.framework (NWListener, NWConnection, NetService)
+- **Сеть**: BSD-сокеты (POSIX): UDP broadcast-обнаружение + TCP канал данных
 - **Хранилище**: SQLite3 (системная библиотека)
 - **Криптография**: CryptoKit (SHA-256)
 
@@ -20,17 +20,20 @@
 | `SettingsStore.swift` | Настройки (UserDefaults) |
 | `ClipboardMonitor.swift` | Монитор буфера (NSPasteboard) |
 | `ClipHistoryStore.swift` | SQLite хранилище истории |
-| `SyncEngine.swift` | mDNS + WebSocket синхронизация |
+| `SyncEngine.swift` | UDP broadcast + TCP синхронизация |
 | `MainView.swift` | Главное окно (поиск, история) |
 | `SettingsView.swift` | Диалог настроек |
 | `Utils.swift` | SHA-256, парсинг адресов |
 
 ## Протокол синхронизации
 
-Полностью совместим с JVM-версией (Kotlin Compose):
+Полностью совместим с Windows-клиентом (один и тот же протокол на обеих платформах):
 
-- **mDNS**: `_clipshare._tcp.local`
-- **WebSocket**: JSON-сообщения `hello`, `entry`, `historyRequest`, `historyResponse`
+- **UDP broadcast-обнаружение**: JSON-датаграммы `{"type":"discover"|"hello", deviceId, deviceName, port}`
+  рассылаются на 255.255.255.255:PORT каждые 5 секунд
+- **TCP канал данных**: length-prefixed кадры (4 байта big-endian длина + UTF-8 JSON),
+  сообщения `hello`, `entry`, `historyRequest`, `historyResponse`
+- **Порт**: настраиваемый, по умолчанию **8765** (одинаковый на всех устройствах)
 - **Дедупликация**: SHA-256 хеш контента
 
 ## Сборка
@@ -63,15 +66,15 @@ open ClipShare.app
 - Дедупликация через SHA-256
 - Подавление эха при копировании из истории
 
-### 2. mDNS обнаружение
-- `NetService` — регистрация сервиса
-- `NetServiceBrowser` — поиск других устройств
-- TXT-ключи: `deviceId`, `deviceName`, `port`
+### 2. UDP broadcast-обнаружение
+- Периодические discover-датаграммы на broadcast-адреса подсети (255.255.255.255 + directed broadcast)
+- Unicast hello-ответы обнаруженным пирам
+- Пир считается живым, пока получает от него датаграммы (таймаут 30 с)
 
-### 3. WebSocket сервер
-- `NWListener` на случайном порту
-- Ручная обработка WS-кадров (RFC 6455)
-- Поддержка mask/unmask, ping/pong, close
+### 3. TCP канал данных
+- `TcpListener`/listen-сокет на настраиваемом порту (по умолчанию 8765)
+- Length-prefixed кадры: 4 байта big-endian длина + UTF-8 JSON
+- Без WebSocket: меньше кода, нет handshake-оверхеда
 
 ### 4. SQLite хранилище
 - Системный SQLite3 через C API
@@ -98,8 +101,8 @@ open ClipShare.app
 | Запуск | ~1-2 сек | ~0.1 сек |
 | Потребление RAM | ~200 МБ | ~50 МБ |
 | Интеграция с macOS | Через AWT | Нативная (NSPasteboard) |
-| mDNS | JmDNS | NetService (системный) |
-| WebSocket | Ktor | Network.framework |
+| Обнаружение | JmDNS (mDNS) | UDP broadcast (BSD-сокеты) |
+| Канал данных | WebSocket (Ktor) | TCP length-prefixed (BSD-сокеты) |
 | UI | Compose Multiplatform | SwiftUI |
 
 ## Лицензия

@@ -15,6 +15,7 @@ public class SettingsStore
     private string _deviceId;
     private string _deviceName;
     private int _maxHistoryEntries;
+    private int _listenPort;
     private bool _syncEnabled;
     private bool _autoStart;
 
@@ -48,6 +49,20 @@ public class SettingsStore
         {
             _maxHistoryEntries = value;
             SaveToRegistry("MaxHistoryEntries", value);
+        }
+    }
+
+    /// <summary>
+    /// Порт прослушивания (UDP discovery + TCP канал данных). По умолчанию 8765.
+    /// Оба клиента в сети должны использовать один и тот же порт.
+    /// </summary>
+    public int ListenPort
+    {
+        get => _listenPort;
+        set
+        {
+            _listenPort = value;
+            SaveToRegistry("ListenPort", value);
         }
     }
 
@@ -98,6 +113,14 @@ public class SettingsStore
 
         // MaxHistoryEntries
         _maxHistoryEntries = Convert.ToInt32(key.GetValue("MaxHistoryEntries") ?? 500);
+
+        // ListenPort (по умолчанию 8765)
+        _listenPort = Convert.ToInt32(key.GetValue("ListenPort") ?? 8765);
+        if (_listenPort <= 0 || _listenPort > 65535)
+        {
+            _listenPort = 8765;
+            key.SetValue("ListenPort", _listenPort);
+        }
 
         // SyncEnabled
         var syncEnabledValue = key.GetValue("SyncEnabled");
