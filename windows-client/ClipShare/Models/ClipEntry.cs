@@ -72,4 +72,8 @@ public class SyncMessage
 
     [JsonPropertyName("entries")]
     public List<ClipEntry> Entries { get; set; } = new();
+
+    /// <summary>TCP-порт, на котором слушает отправитель (0 если неизвестен).</summary>
+    [JsonPropertyName("port")]
+    public int Port { get; set; }
 }

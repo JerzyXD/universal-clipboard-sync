@@ -59,11 +59,13 @@ struct PeerInfo: Identifiable, Hashable {
     let port: Int
 }
 
-/// Служебное сообщение протокола синхронизации (совместимо с JVM-версией).
+/// Служебное сообщение протокола синхронизации (совместимо с Windows-клиентом).
 struct SyncMessage: Codable {
     var type: String
     var deviceId: String = ""
     var deviceName: String = ""
     var entry: ClipEntry?
     var entries: [ClipEntry] = []
+    /// TCP-порт, на котором слушает отправитель (0 если неизвестен).
+    var port: Int = 0
 }

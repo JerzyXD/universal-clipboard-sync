@@ -48,9 +48,17 @@ final class AppState: ObservableObject {
             Task { @MainActor in self?.statusMessage = message }
         }
 
-        // Реагируем на смену настроек.
+        // Провайдер истории для ответа на historyRequest от пиров
+        sync.historyProvider = { [weak self] in
+            guard let self else { return [] }
+            let limit = self.settings.maxHistoryEntries > 0 ? self.settings.maxHistoryEntries : 200
+            return self.store.search("", limit: limit)
+        }
+
+        // Реагируем на смену настроек (только на изменения, не на начальное значение).
         settingsCancellable = settings.$syncEnabled
             .removeDuplicates()
+            .dropFirst() // пропускаем начальное значение — start() вызывается явно из start()
             .sink { [weak self] enabled in
                 guard let self else { return }
                 if enabled { self.sync.start() } else { self.sync.stop() }
@@ -152,6 +160,18 @@ final class AppState: ObservableObject {
     func copyToClipboard(_ entry: ClipEntry) {
         if let text = entry.text {
             clipboard.copyToClipboard(text)
+        }
+    }
+
+    /// Применить смену порта прослушивания: перезапустить синхронизацию,
+    /// если она активна.
+    func applyListenPortChange() {
+        let wasRunning = sync.currentListenPort > 0
+        if wasRunning {
+            sync.stop()
+        }
+        if settings.syncEnabled {
+            sync.start()
         }
     }
 

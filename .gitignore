@@ -18,6 +18,8 @@ local.properties
 *.key
 *.psk
 # Build artifacts (installers are uploaded to GitHub Releases)
+windows-client/ClipShare/bin/
+windows-client/ClipShare/obj/
 
 # Swift / macOS client
 macos-client/.build/

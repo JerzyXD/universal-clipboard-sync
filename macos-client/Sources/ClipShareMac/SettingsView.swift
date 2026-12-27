@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// Диалог настроек.
 struct SettingsView: View {
@@ -7,7 +8,7 @@ struct SettingsView: View {
     @State private var manualAddress: String = ""
     @State private var unlimitedHistory: Bool = false
     @State private var maxHistoryText: String = ""
-    @State private var showDevicesList = false
+    @State private var listenPortText: String = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -52,48 +53,39 @@ struct SettingsView: View {
                 Toggle("Синхронизация включена", isOn: appState.syncEnabledBinding)
 
                 HStack {
+                    Text("Порт соединения (одинаковый на всех устройствах)")
+                    Spacer()
+                    TextField("", text: $listenPortText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 80)
+                        .multilineTextAlignment(.trailing)
+                        .onChange(of: listenPortText) { newValue in
+                            if let num = Int(newValue), num > 0, num <= 65535 {
+                                appState.settings.listenPort = num
+                                appState.applyListenPortChange()
+                            }
+                        }
+                }
+
+                HStack {
+                    Text("Адрес этого устройства")
+                    Spacer()
+                    TextField("", text: .constant(appState.sync.localAddress))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 200)
+                        .multilineTextAlignment(.trailing)
+                    Button("Копировать") {
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        pasteboard.setString(appState.sync.localAddress, forType: .string)
+                    }
+                }
+
+                HStack {
                     TextField("Ручное подключение (host:port)", text: $manualAddress)
                         .textFieldStyle(.roundedBorder)
                     Button("Подключиться") {
                         connectManually()
-                    }
-                }
-
-                // Локальный адрес и список устройств
-                HStack {
-                    Text("Локальный адрес:")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(appState.localAddress)
-                        .font(.system(.caption, design: .monospaced))
-                    Button("Копировать") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(appState.localAddress, forType: .string)
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                }
-
-                if !appState.peers.isEmpty {
-                    Button(showDevicesList ? "Скрыть устройства" : "Показать устройства (\(appState.peers.count))") {
-                        showDevicesList.toggle()
-                    }
-                    .font(.caption)
-
-                    if showDevicesList {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(appState.peers, id: \.deviceId) { peer in
-                                HStack {
-                                    Text(peer.displayName)
-                                        .font(.caption)
-                                    Spacer()
-                                    Text("\(peer.host):\(peer.port)")
-                                        .font(.system(.caption2, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .padding(.leading)
                     }
                 }
             }
@@ -113,17 +105,18 @@ struct SettingsView: View {
         .onAppear {
             unlimitedHistory = appState.settings.maxHistoryEntries == 0
             maxHistoryText = appState.settings.maxHistoryEntries > 0 ? String(appState.settings.maxHistoryEntries) : "500"
+            listenPortText = String(appState.settings.listenPort)
         }
     }
 
     private func connectManually() {
-        // Ручное подключение к пиру по host:port (fallback, если mDNS не работает).
+        // Ручное подключение к пиру по host:port (fallback, если broadcast не работает).
         guard let parsed = AddressParser.parse(manualAddress) else {
             appState.statusMessage = "Неверный адрес. Ожидается host:port"
             return
         }
         appState.statusMessage = "Подключение к \(parsed.host):\(parsed.port)…"
-        // Используем тот же механизм, что и для mDNS-пиров: WS-клиент.
+        // Используем тот же механизм, что и для обнаруженных пиров: TCP-клиент.
         syncEngineConnect(host: parsed.host, port: parsed.port)
     }
 

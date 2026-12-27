@@ -11,6 +11,7 @@ final class SettingsStore: ObservableObject {
         static let syncEnabled = "syncEnabled"
         static let deviceId = "deviceId"
         static let autoStart = "autoStart"
+        static let listenPort = "listenPort"
     }
 
     private let defaults: UserDefaults
@@ -33,6 +34,15 @@ final class SettingsStore: ObservableObject {
         didSet { defaults.set(syncEnabled, forKey: Keys.syncEnabled) }
     }
 
+    /// Порт прослушивания (UDP discovery + TCP канал данных). По умолчанию 8765.
+    /// Все устройства в сети должны использовать один и тот же порт.
+    @Published var listenPort: Int {
+        didSet {
+            guard listenPort != oldValue else { return }
+            defaults.set(listenPort, forKey: Keys.listenPort)
+        }
+    }
+
     @Published var autoStart: Bool {
         didSet { defaults.set(autoStart, forKey: Keys.autoStart) }
     }
@@ -43,6 +53,7 @@ final class SettingsStore: ObservableObject {
             Keys.maxHistoryEntries: 500,
             Keys.syncEnabled: true,
             Keys.autoStart: false,
+            Keys.listenPort: 8765,
         ])
         if defaults.string(forKey: Keys.deviceId) == nil {
             defaults.set(UUID().uuidString, forKey: Keys.deviceId)
@@ -52,6 +63,8 @@ final class SettingsStore: ObservableObject {
         self.maxHistoryEntries = defaults.integer(forKey: Keys.maxHistoryEntries)
         self.syncEnabled = defaults.bool(forKey: Keys.syncEnabled)
         self.autoStart = defaults.bool(forKey: Keys.autoStart)
+        let storedPort = defaults.integer(forKey: Keys.listenPort)
+        self.listenPort = (storedPort > 0 && storedPort <= 65535) ? storedPort : 8765
     }
 
     static func defaultDeviceName() -> String {

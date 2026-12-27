@@ -2,22 +2,23 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using ClipShare.Models;
-using Makaretu.Dns;
 
 namespace ClipShare.Services;
 
 /// <summary>
 /// P2P-синхронизация буфера обмена через локальную сеть.
 ///
-/// Протокол полностью совместим с macOS-клиентом (Network.framework):
-/// - mDNS: сервис `_clipshare._tcp.local`, TXT-ключи deviceId/deviceName/port
-/// - WebSocket: JSON-сообщения hello / entry / historyRequest / historyResponse
+/// Протокол (одинаковый на Windows и macOS, порт по умолчанию 8765):
+/// - UDP broadcast-обнаружение: периодические JSON-датаграммы
+///   {"type":"discover"|"hello", deviceId, deviceName, port} на 255.255.255.255:PORT
+/// - TCP канал данных: length-prefixed кадры (4 байта big-endian длина + UTF-8 JSON)
+///   сообщения hello / entry / historyRequest / historyResponse
 ///
-/// Реализовано на Makaretu.Dns (mDNS) + System.Net.WebSockets (WebSocket).
+/// Реализовано только на системной сети (.NET BCL): UdpClient + TcpListener/TcpClient.
+/// Без внешних зависимостей (mDNS/WebSocket больше не используются).
 /// </summary>
 public class SyncEngine : IDisposable
 {
@@ -30,49 +31,51 @@ public class SyncEngine : IDisposable
     /// <summary>Ошибка инициализации.</summary>
     public event Action<string>? OnError;
 
-    private readonly SettingsStore _settings;
-    private readonly ConcurrentDictionary<string, PeerInfo> _peers = new();
-    private readonly ConcurrentDictionary<string, ClientWebSocket> _outboundSockets = new();
-    private readonly ConcurrentDictionary<string, NetworkStream> _inboundSockets = new();
+    /// <summary>
+    /// Провайдер последних записей истории (для ответа на historyRequest).
+    /// Устанавливается из AppState; если не задан — история не отдаётся.
+    /// </summary>
+    public Func<List<ClipEntry>>? HistoryProvider { get; set; }
 
-    private MulticastService? _mdnsService;
-    private ServiceDiscovery? _serviceDiscovery;
-    private ServiceProfile? _serviceProfile;
+    private const int DefaultPort = 8765;
+    private const int MaxMessageSize = 4 * 1024 * 1024; // 4 МБ на сообщение
+    private static readonly TimeSpan DiscoveryInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan PeerTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan ManualConnectTimeout = TimeSpan.FromSeconds(10);
+
+    private readonly SettingsStore _settings;
+    private readonly JsonSerializerOptions _jsonOptions = new() { PropertyNameCaseInsensitive = true };
+
+    /// <summary>Пир: адрес + время последнего подтверждения жизни.</summary>
+    private sealed class PeerState
+    {
+        public required PeerInfo Info { get; init; }
+        public DateTime LastSeenUtc { get; set; }
+    }
+
+    private readonly ConcurrentDictionary<string, PeerState> _peers = new();
+
+    /// <summary>Исходящие TCP-соединения по deviceId (ключ словаря _peers).</summary>
+    private readonly ConcurrentDictionary<string, TcpConnection> _outbound = new();
+    /// <summary>Входящие TCP-соединения по endpoint.</summary>
+    private readonly ConcurrentDictionary<string, TcpConnection> _inbound = new();
+
+    private UdpClient? _udp;
     private TcpListener? _tcpListener;
     private CancellationTokenSource? _cts;
     private volatile bool _running;
     private bool _disposed;
     private int _listenPort;
 
-    /// <summary>Порт, на котором слушает WebSocket-сервер этого устройства (0 если не запущен).</summary>
+    /// <summary>Порт, на котором это устройство слушает (0 если не запущен).</summary>
     public int ListenPort => _listenPort;
 
-    /// <summary>Локальный адрес этого устройства для ручного подключения (host:port).</summary>
+    /// <summary>Локальный адрес этого устройства (host:port) для ручного подключения.</summary>
     public string LocalAddress => _listenPort > 0 ? $"{GetLocalIPAddress()}:{_listenPort}" : "сервер не запущен";
 
     public SyncEngine(SettingsStore settings)
     {
         _settings = settings;
-    }
-
-    /// <summary>
-    /// Получить локальный IP-адрес этой машины (первый не-loopback IPv4).
-    /// </summary>
-    private static string GetLocalIPAddress()
-    {
-        try
-        {
-            foreach (var ip in Dns.GetHostAddresses(Dns.GetHostName()))
-            {
-                if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
-                    return ip.ToString();
-            }
-        }
-        catch
-        {
-            // Сеть недоступна
-        }
-        return "127.0.0.1";
     }
 
     // MARK: - Lifecycle
@@ -85,8 +88,9 @@ public class SyncEngine : IDisposable
 
         try
         {
-            StartWebSocketServer();
-            StartMdns();
+            StartUdpDiscovery();
+            StartTcpListener();
+            _ = Task.Run(PrunePeersLoopAsync);
         }
         catch (Exception ex)
         {
@@ -99,41 +103,362 @@ public class SyncEngine : IDisposable
         if (!_running) return;
         _running = false;
 
-        _cts?.Cancel();
+        try { _cts?.Cancel(); } catch { }
 
-        // Закрыть все исходящие соединения
-        foreach (var ws in _outboundSockets.Values)
+        foreach (var conn in _outbound.Values)
         {
-            try { ws.Dispose(); } catch { }
+            try { conn.Dispose(); } catch { }
         }
-        _outboundSockets.Clear();
+        _outbound.Clear();
 
-        // Закрыть все входящие соединения
-        foreach (var ws in _inboundSockets.Values)
+        foreach (var conn in _inbound.Values)
         {
-            try { ws.Dispose(); } catch { }
+            try { conn.Dispose(); } catch { }
         }
-        _inboundSockets.Clear();
+        _inbound.Clear();
 
-        // Остановить mDNS
-        try
-        {
-            _serviceDiscovery?.Unadvertise();
-            _serviceDiscovery?.Dispose();
-        }
-        catch { }
-        _serviceDiscovery = null;
-        _serviceProfile = null;
+        try { _udp?.Close(); } catch { }
+        _udp = null;
 
-        try { _mdnsService?.Stop(); } catch { }
-        _mdnsService = null;
-
-        // Остановить TCP-сервер
         try { _tcpListener?.Stop(); } catch { }
         _tcpListener = null;
 
+        _listenPort = 0;
         _peers.Clear();
         PublishPeers();
+    }
+
+    public void Dispose()
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            Stop();
+            _cts?.Dispose();
+            _cts = null;
+        }
+    }
+
+    // MARK: - UDP broadcast discovery
+
+    private void StartUdpDiscovery()
+    {
+        var port = ResolveListenPort();
+
+        _udp = new UdpClient(AddressFamily.InterNetwork);
+        _udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        _udp.Client.Bind(new IPEndPoint(IPAddress.Any, port));
+        _udp.EnableBroadcast = true;
+
+        _ = Task.Run(UdpReceiveLoopAsync);
+        _ = Task.Run(UdpAnnounceLoopAsync);
+    }
+
+    /// <summary>
+    /// Периодически рассылает discover-датаграмму всем в подсети (broadcast).
+    /// </summary>
+    private async Task UdpAnnounceLoopAsync()
+    {
+        var token = _cts?.Token ?? default;
+        while (_running && !token.IsCancellationRequested)
+        {
+            try
+            {
+                var message = new SyncMessage
+                {
+                    Type = "discover",
+                    DeviceId = _settings.DeviceId,
+                    DeviceName = _settings.DeviceName,
+                    Port = _settings.ListenPort > 0 ? _settings.ListenPort : DefaultPort
+                };
+                var bytes = JsonSerializer.SerializeToUtf8Bytes(message, _jsonOptions);
+
+                foreach (var endpoint in BroadcastEndpoints(ResolveListenPort()))
+                {
+                    try
+                    {
+                        await _udp!.SendAsync(bytes, bytes.Length, endpoint);
+                    }
+                    catch
+                    {
+                        // Сеть недоступна — попробуем на следующем витке
+                    }
+                }
+            }
+            catch
+            {
+                // Ошибка сериализации/отправки — продолжим позже
+            }
+
+            try { await Task.Delay(DiscoveryInterval, token); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    private async Task UdpReceiveLoopAsync()
+    {
+        var token = _cts?.Token ?? default;
+        while (_running && !token.IsCancellationRequested)
+        {
+            try
+            {
+                var result = await _udp!.ReceiveAsync(token);
+                HandleDiscoveryDatagram(result);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                if (!_running) break;
+                await Task.Delay(200, token).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private void HandleDiscoveryDatagram(UdpReceiveResult result)
+    {
+        try
+        {
+            var message = JsonSerializer.Deserialize<SyncMessage>(result.Buffer, _jsonOptions);
+            if (message == null) return;
+            if (string.IsNullOrEmpty(message.DeviceId) || message.DeviceId == _settings.DeviceId) return;
+
+            var host = ((IPEndPoint?)result.RemoteEndPoint)?.Address.ToString() ?? "unknown";
+            var port = _settings.ListenPort > 0 ? _settings.ListenPort : DefaultPort;
+
+            switch (message.Type.ToLowerInvariant())
+            {
+                case "discover":
+                    // Чужой discover — отвечаем своим hello в unicast и подключаемся.
+                    var peerPort = message.Port > 0 ? message.Port : port;
+                    TouchPeer(message.DeviceId, message.DeviceName, host, peerPort);
+                    _ = SendUdpAsync(new SyncMessage
+                    {
+                        Type = "hello",
+                        DeviceId = _settings.DeviceId,
+                        DeviceName = _settings.DeviceName,
+                        Port = ResolveListenPort()
+                    }, result.RemoteEndPoint);
+                    EnsureOutboundConnected(message.DeviceId, host, peerPort);
+                    break;
+
+                case "hello":
+                    // Пир подтвердил своё существование — обновляем и подключаемся.
+                    var helloPort = message.Port > 0 ? message.Port : port;
+                    TouchPeer(message.DeviceId, message.DeviceName, host, helloPort);
+                    EnsureOutboundConnected(message.DeviceId, host, helloPort);
+                    break;
+            }
+        }
+        catch
+        {
+            // Битый JSON — проигнорируем
+        }
+    }
+
+    private async Task SendUdpAsync(SyncMessage message, IPEndPoint? endpoint)
+    {
+        try
+        {
+            var udp = _udp;
+            if (udp == null || endpoint == null) return;
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(message, _jsonOptions);
+            await udp.SendAsync(bytes, bytes.Length, endpoint);
+        }
+        catch
+        {
+            // Не удалось отправить — не критично
+        }
+    }
+
+    /// <summary>
+    /// Broadcast-адреса для объявления: 255.255.255.255 + directed broadcast
+    /// каждой активной IPv4-подсети (чтобы работало за разными масками).
+    /// </summary>
+    private static IEnumerable<IPEndPoint> BroadcastEndpoints(int port)
+    {
+        var endpoints = new List<IPEndPoint> { new(IPAddress.Broadcast, port) };
+        try
+        {
+            foreach (var net in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (net.OperationalStatus != OperationalStatus.Up) continue;
+                if (net.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+
+                foreach (var ua in net.GetIPProperties().UnicastAddresses)
+                {
+                    var addr = ua.Address;
+                    var mask = ua.IPv4Mask;
+                    if (addr.AddressFamily != AddressFamily.InterNetwork || mask == null) continue;
+
+                    var bcast = GetBroadcastAddress(addr, mask);
+                    if (bcast != null)
+                        endpoints.Add(new IPEndPoint(bcast, port));
+                }
+            }
+        }
+        catch
+        {
+            // Сеть недоступна — только global broadcast
+        }
+        return endpoints.Distinct().ToList();
+    }
+
+    private static IPAddress? GetBroadcastAddress(IPAddress address, IPAddress mask)
+    {
+        var addrBytes = address.GetAddressBytes();
+        var maskBytes = mask.GetAddressBytes();
+
+        var result = new byte[4];
+        for (int i = 0; i < 4; i++)
+            result[i] = (byte)(addrBytes[i] | (byte)(maskBytes[i] ^ 0xFF));
+
+        return new IPAddress(result);
+    }
+
+    // MARK: - TCP data channel
+
+    private void StartTcpListener()
+    {
+        var port = ResolveListenPort();
+
+        _tcpListener = new TcpListener(IPAddress.Any, port);
+        _tcpListener.Start();
+        _listenPort = ((IPEndPoint)_tcpListener.LocalEndpoint).Port;
+
+        _ = Task.Run(AcceptTcpLoopAsync);
+    }
+
+    private async Task AcceptTcpLoopAsync()
+    {
+        var token = _cts?.Token ?? default;
+        while (_running && !token.IsCancellationRequested)
+        {
+            try
+            {
+                var client = await _tcpListener!.AcceptTcpClientAsync(token);
+                client.NoDelay = true;
+                _ = Task.Run(() => HandleInboundConnectionAsync(client, token), token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                if (!_running) break;
+                try { await Task.Delay(200, token); } catch (OperationCanceledException) { break; }
+            }
+        }
+    }
+
+    private async Task HandleInboundConnectionAsync(TcpClient client, CancellationToken token)
+    {
+        var key = client.Client.RemoteEndPoint?.ToString() ?? Guid.NewGuid().ToString("N");
+        var connection = new TcpConnection(client);
+        _inbound[key] = connection;
+
+        try
+        {
+            // Приветствие, чтобы удалённая сторона узнала нас
+            await connection.SendJsonAsync(new SyncMessage
+            {
+                Type = "hello",
+                DeviceId = _settings.DeviceId,
+                DeviceName = _settings.DeviceName
+            }, token);
+
+            await ReceiveLoopAsync(connection, token);
+        }
+        catch
+        {
+            // Соединение разорвано — штатная ситуация
+        }
+        finally
+        {
+            _inbound.TryRemove(key, out _);
+            connection.Dispose();
+        }
+    }
+
+    private async Task ReceiveLoopAsync(TcpConnection connection, CancellationToken token)
+    {
+        var remoteHost = connection.RemoteHost;
+        var remotePort = connection.RemotePort;
+
+        while (_running && !token.IsCancellationRequested)
+        {
+            var header = await connection.ReadExactAsync(4, token);
+            if (header == null) break;
+
+            var length = ((int)header[0] << 24) | (header[1] << 16) | (header[2] << 8) | header[3];
+            if (length <= 0 || length > MaxMessageSize) break;
+
+            var payload = await connection.ReadExactAsync(length, token);
+            if (payload == null) break;
+
+            ProcessMessage(payload, remoteHost, remotePort);
+        }
+    }
+
+    private void ProcessMessage(byte[] payload, string remoteHost, int remotePort)
+    {
+        try
+        {
+            var message = JsonSerializer.Deserialize<SyncMessage>(payload, _jsonOptions);
+            if (message == null) return;
+
+            switch (message.Type.ToLowerInvariant())
+            {
+                case "hello":
+                    if (!string.IsNullOrEmpty(message.DeviceId) && message.DeviceId != _settings.DeviceId)
+                    {
+                        // Пир подтвердил TCP-соединение — обновляем lastSeen и адрес.
+                        TouchPeer(message.DeviceId, message.DeviceName, remoteHost, remotePort);
+                    }
+                    break;
+
+                case "entry":
+                    if (message.Entry != null)
+                        EmitIncomingEntry(message.Entry);
+                    break;
+
+                case "historyrequest":
+                    // Пир запросил историю — отвечаем своим historyResponse
+                    _ = Task.Run(async () =>
+                    {
+                        var entries = HistoryProvider?.Invoke() ?? new List<ClipEntry>();
+                        var reply = new SyncMessage
+                        {
+                            Type = "historyResponse",
+                            DeviceId = _settings.DeviceId,
+                            DeviceName = _settings.DeviceName,
+                            Entries = entries
+                        };
+                        await BroadcastRawAsync(reply);
+                    });
+                    break;
+
+                case "historyresponse":
+                    foreach (var entry in message.Entries)
+                        EmitIncomingEntry(entry);
+                    break;
+            }
+        }
+        catch (JsonException)
+        {
+            // Невалидный JSON — проигнорируем
+        }
+    }
+
+    private void EmitIncomingEntry(ClipEntry entry)
+    {
+        if (entry.SourceDeviceId == _settings.DeviceId)
+            return;
+
+        OnIncomingEntry?.Invoke(entry);
     }
 
     // MARK: - Broadcasting
@@ -153,10 +478,7 @@ public class SyncEngine : IDisposable
             Entry = entry
         };
 
-        var json = JsonSerializer.Serialize(message);
-        var bytes = Encoding.UTF8.GetBytes(json);
-
-        await SendToAllAsync(bytes);
+        await BroadcastRawAsync(message);
     }
 
     /// <summary>
@@ -173,640 +495,319 @@ public class SyncEngine : IDisposable
             DeviceName = _settings.DeviceName
         };
 
-        var json = JsonSerializer.Serialize(message);
-        var bytes = Encoding.UTF8.GetBytes(json);
-
-        await SendToAllAsync(bytes);
+        await BroadcastRawAsync(message);
     }
 
-    private async Task SendToAllAsync(byte[] bytes)
+    private async Task BroadcastRawAsync(SyncMessage message)
     {
         var token = _cts?.Token ?? default;
-
-        // Исходящие соединения (ClientWebSocket)
-        foreach (var ws in _outboundSockets.Values)
-        {
-            if (ws.State == WebSocketState.Open)
-            {
-                try
-                {
-                    await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, token);
-                }
-                catch
-                {
-                    // Соединение разорвано — проигнорируем
-                }
-            }
-        }
-
-        // Входящие соединения (NetworkStream) — отправляем WS frame вручную
-        foreach (var kvp in _inboundSockets)
-        {
-            try
-            {
-                await WriteWebSocketFrameAsync(kvp.Value, bytes, token);
-            }
-            catch
-            {
-                // Соединение разорвано — удалите из словаря
-                _inboundSockets.TryRemove(kvp.Key, out _);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Записать один текстовый WS-кадр (без маскировки, сервер->клиент) в поток.
-    /// </summary>
-    private static async Task WriteWebSocketFrameAsync(NetworkStream stream, byte[] payload, CancellationToken token)
-    {
-        // Заголовок кадра: FIN + text opcode (0x81), затем длина (без mask b
-        byte[] header;
-        if (payload.Length < 126)
-        {
-            header = new byte[] { 0x81, (byte)payload.Length };
-        }
-        else if (payload.Length <= ushort.MaxValue)
-        {
-            header = new byte[] { 0x81, 126, (byte)(payload.Length >> 8), (byte)(payload.Length & 0xFF) };
-        }
-        else
-        {
-            header = new byte[10];
-            header[0] = 0x81;
-            header[1] = 127;
-            long len = payload.Length;
-            for (int i = 0; i < 8; i++)
-            {
-                header[9 - i] = (byte)(len & 0xFF);
-                len >>= 8;
-            }
-        }
-
-        await stream.WriteAsync(header, token);
-        await stream.WriteAsync(payload, token);
-    }
-
-    // MARK: - WebSocket Server (TCP + ручной WS handshake)
-
-    private void StartWebSocketServer()
-    {
+        byte[] bytes;
         try
         {
-            _tcpListener = new TcpListener(IPAddress.Any, 0);
-            _tcpListener.Start();
-            _listenPort = ((IPEndPoint)_tcpListener!.LocalEndpoint!).Port;
-
-            _ = Task.Run(AcceptTcpConnectionsAsync);
-        }
-        catch (Exception ex)
-        {
-            OnError?.Invoke($"Не удалось запустить WebSocket сервер: {ex.Message}");
-        }
-    }
-
-    private async Task AcceptTcpConnectionsAsync()
-    {
-        var token = _cts?.Token ?? default;
-
-        while (_running && !token.IsCancellationRequested)
-        {
-            try
-            {
-                var tcpClient = await _tcpListener!.AcceptTcpClientAsync(token);
-                _ = Task.Run(() => HandleTcpConnectionAsync(tcpClient, token), token);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception)
-            {
-                if (!_running) break;
-                // Временная ошибка — продолжаем
-                await Task.Delay(100, token);
-            }
-        }
-    }
-
-    private async Task HandleTcpConnectionAsync(TcpClient tcpClient, CancellationToken token)
-    {
-        var streamKey = tcpClient.Client.RemoteEndPoint?.ToString() ?? Guid.NewGuid().ToString();
-        NetworkStream? registeredStream = null;
-
-        try
-        {
-            tcpClient.NoDelay = true;
-            var stream = tcpClient.GetStream();
-
-            // WebSocket handshake (RFC 6455)
-            var handshakeOk = await PerformWebSocketHandshakeAsync(stream, token);
-            if (!handshakeOk)
-            {
-                tcpClient.Close();
-                return;
-            }
-
-            // Зарегистрировать входящее соединение для рассылки
-            registeredStream = stream;
-            _inboundSockets[streamKey] = stream;
-
-            await ReceiveRawWebSocketMessagesAsync(stream, token);
-        }
-        catch (OperationCanceledException)
-        {
-            // Отмена — нормально
-        }
-        catch (Exception)
-        {
-            if (_running)
-            {
-                // Ошибка соединения — логируем но не падаем
-            }
-        }
-        finally
-        {
-            if (registeredStream != null)
-            {
-                _inboundSockets.TryRemove(streamKey, out _);
-            }
-            try { tcpClient.Close(); } catch { }
-        }
-    }
-
-    private async Task<bool> PerformWebSocketHandshakeAsync(NetworkStream stream, CancellationToken token)
-    {
-        try
-        {
-            var buffer = new byte[4096];
-            var builder = new StringBuilder();
-            int bytesRead;
-
-            // Читаем HTTP upgrade request
-            while ((bytesRead = await stream.ReadAsync(buffer, token)) > 0)
-            {
-                builder.Append(Encoding.UTF8.GetString(buffer, 0, bytesRead));
-                if (builder.ToString().Contains("\r\n\r\n"))
-                    break;
-            }
-
-            var request = builder.ToString();
-            if (!request.Contains("Upgrade: websocket", StringComparison.OrdinalIgnoreCase))
-                return false;
-
-            // Извлекаем Sec-WebSocket-Key
-            var keyLine = request.Split('\n')
-                .FirstOrDefault(l => l.TrimStart().StartsWith("Sec-WebSocket-Key:", StringComparison.OrdinalIgnoreCase));
-
-            if (keyLine == null)
-                return false;
-
-            var key = keyLine.Split(':')[1].Trim();
-            var acceptKey = ComputeWebSocketAccept(key);
-
-            // Отправляем 101 Switching Protocols
-            var response = $"HTTP/1.1 101 Switching Protocols\r\n" +
-                           $"Upgrade: websocket\r\n" +
-                           $"Connection: Upgrade\r\n" +
-                           $"Sec-WebSocket-Accept: {acceptKey}\r\n" +
-                           "\r\n";
-
-            var responseBytes = Encoding.UTF8.GetBytes(response);
-            await stream.WriteAsync(responseBytes, token);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static string ComputeWebSocketAccept(string key)
-    {
-        var combined = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-        using var sha1 = System.Security.Cryptography.SHA1.Create();
-        var hash = sha1.ComputeHash(Encoding.UTF8.GetBytes(combined));
-        return Convert.ToBase64String(hash);
-    }
-
-    private async Task ReceiveRawWebSocketMessagesAsync(NetworkStream stream, CancellationToken token)
-    {
-        var buffer = new byte[8192];
-        var messageBuilder = new StringBuilder();
-        var frameBuffer = new List<byte>();
-
-        try
-        {
-            while (_running && !token.IsCancellationRequested)
-            {
-                var bytesRead = await stream.ReadAsync(buffer, token);
-                if (bytesRead == 0) break;
-
-                // Добавляем прочитанные байты в буфер кадров
-                frameBuffer.AddRange(buffer.AsSpan(0, bytesRead).ToArray());
-
-                // Пытаемся извлечьcomplete кадры
-                while (frameBuffer.Count >= 2)
-                {
-                    var firstByte = frameBuffer[0];
-                    var secondByte = frameBuffer[1];
-
-                    var fin = (firstByte & 0x80) != 0;
-                    var opcode = firstByte & 0x0F;
-                    var isMasked = (secondByte & 0x80) != 0;
-                    var payloadLen = secondByte & 0x7F;
-
-                    int headerLen = 2;
-                    long actualPayloadLen = payloadLen;
-
-                    // Extended payload length
-                    if (payloadLen == 126)
-                    {
-                        if (frameBuffer.Count < 4) break; // ждём больше данных
-                        actualPayloadLen = (frameBuffer[2] << 8) | frameBuffer[3];
-                        headerLen = 4;
-                    }
-                    else if (payloadLen == 127)
-                    {
-                        if (frameBuffer.Count < 10) break; // ждём больше данных
-                        actualPayloadLen = 0;
-                        for (int i = 0; i < 8; i++)
-                            actualPayloadLen = (actualPayloadLen << 8) | frameBuffer[2 + i];
-                        headerLen = 10;
-                    }
-
-                    // Masking key (4 байта после заголовка)
-                    int maskKeyOffset = headerLen;
-                    int payloadOffset = headerLen + (isMasked ? 4 : 0);
-                    int totalFrameLen = payloadOffset + (int)actualPayloadLen;
-
-                    // Ждём полный кадр
-                    if (frameBuffer.Count < totalFrameLen) break;
-
-                    // Извлекаем mask key если есть
-                    byte[]? maskKey = null;
-                    if (isMasked)
-                    {
-                        maskKey = new byte[4];
-                        Array.Copy(frameBuffer.ToArray(), maskKeyOffset, maskKey, 0, 4);
-                    }
-
-                    // Извлекаем payload
-                    var payload = new byte[actualPayloadLen];
-                    Array.Copy(frameBuffer.ToArray(), payloadOffset, payload, 0, (int)actualPayloadLen);
-
-                    // Декодируем если замаскирован
-                    if (maskKey != null)
-                    {
-                        for (int i = 0; i < payload.Length; i++)
-                            payload[i] ^= maskKey[i % 4];
-                    }
-
-                    // Удалим обработанный кадр из буфера
-                    frameBuffer.RemoveRange(0, totalFrameLen);
-
-                    // Обрабатываем opcode
-                    if (opcode == 0x8) // Close
-                    {
-                        return;
-                    }
-                    else if (opcode == 0x9) // Ping
-                    {
-                        // Respond with pong (упрощённо - игнорируем)
-                        continue;
-                    }
-                    else if (opcode == 0x1) // Text
-                    {
-                        messageBuilder.Append(Encoding.UTF8.GetString(payload));
-
-                        // Предполагаем, что сообщение completo в этом frame (FIN=1)
-                        if (fin)
-                        {
-                            var message = messageBuilder.ToString();
-                            messageBuilder.Clear();
-                            ProcessMessage(message);
-                        }
-                    }
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // Отмена — нормально
-        }
-        catch
-        {
-            // Соединение закрыто
-        }
-    }
-
-    private void ProcessMessage(string rawMessage)
-    {
-        try
-        {
-            var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
-            var message = JsonSerializer.Deserialize<SyncMessage>(rawMessage, options);
-
-            if (message == null) return;
-
-            switch (message.Type.ToLowerInvariant())
-            {
-                case "hello":
-                    HandleHelloMessage(message);
-                    break;
-                case "entry":
-                    if (message.Entry != null)
-                        EmitIncomingEntry(message.Entry);
-                    break;
-                case "historyRequest":
-                    // Ответ на запрос истории — в текущей реализации не отправляем
-                    break;
-                case "historyResponse":
-                    foreach (var entry in message.Entries)
-                    {
-                        EmitIncomingEntry(entry);
-                    }
-                    break;
-            }
+            bytes = JsonSerializer.SerializeToUtf8Bytes(message, _jsonOptions);
         }
         catch (JsonException)
         {
-            // Невалидный JSON — проигнорируем
+            return;
+        }
+
+        // Исходящие соединения
+        foreach (var kvp in _outbound)
+        {
+            try
+            {
+                await kvp.Value.SendJsonRawAsync(bytes, token);
+            }
+            catch
+            {
+                // Соединение разорвано — удалится в своём receive-цикле
+            }
+        }
+
+        // Входящие соединения
+        foreach (var kvp in _inbound)
+        {
+            try
+            {
+                await kvp.Value.SendJsonRawAsync(bytes, token);
+            }
+            catch
+            {
+                _inbound.TryRemove(kvp.Key, out _);
+            }
         }
     }
 
-    private void HandleHelloMessage(SyncMessage message)
+    // MARK: - Outbound TCP connections
+
+    /// <summary>
+    /// Ручное подключение к пиру по host:port.
+    /// Бросает исключение, если не удалось подключиться (UI показывает ошибку).
+    /// </summary>
+    public async Task ConnectToPeerManuallyAsync(string host, int port)
     {
-        if (string.IsNullOrEmpty(message.DeviceId) || message.DeviceId == _settings.DeviceId)
-            return;
+        if (!_running)
+            throw new InvalidOperationException("Синхронизация не запущена (включите её в настройках)");
 
-        var peer = new PeerInfo
+        using var timeoutCts = new CancellationTokenSource(ManualConnectTimeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_cts?.Token ?? default, timeoutCts.Token);
+
+        var client = new TcpClient { NoDelay = true };
+        try
         {
-            DeviceId = message.DeviceId,
-            DisplayName = string.IsNullOrEmpty(message.DeviceName) ? message.DeviceId : message.DeviceName,
-            Host = "remote",
-            Port = 0
-        };
+            await client.ConnectAsync(host, port, linked.Token);
+        }
+        catch (Exception ex)
+        {
+            client.Dispose();
+            throw new InvalidOperationException($"Не удалось подключиться к {host}:{port}: {ex.Message}", ex);
+        }
 
-        AddPeer(peer);
+        var deviceId = $"manual-{host}:{port}";
+        var connection = new TcpConnection(client);
+        _outbound[deviceId] = connection;
+        TouchPeer(deviceId, $"{host}:{port}", host, port);
+
+        // Цикл приёма работает в фоне; при обрыве соединение убирается из словаря.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await connection.SendJsonAsync(new SyncMessage
+                {
+                    Type = "hello",
+                    DeviceId = _settings.DeviceId,
+                    DeviceName = _settings.DeviceName
+                }, _cts?.Token ?? default);
+
+                await ReceiveLoopAsync(connection, _cts?.Token ?? default);
+            }
+            catch
+            {
+                // Соединение разорвано — уберём из исходящих
+            }
+            finally
+            {
+                _outbound.TryRemove(deviceId, out _);
+                connection.Dispose();
+            }
+        });
     }
 
-    private void EmitIncomingEntry(ClipEntry entry)
+    private void EnsureOutboundConnected(string deviceId, string host, int port)
     {
-        if (entry.SourceDeviceId == _settings.DeviceId)
-            return;
+        if (!_running) return;
+        if (_outbound.ContainsKey(deviceId)) return;
 
-        OnIncomingEntry?.Invoke(entry);
+        _ = Task.Run(async () =>
+        {
+            var attempt = 0;
+            while (_running)
+            {
+                try
+                {
+                    await ConnectOutboundAsync(deviceId, host, port);
+                    return; // успех — цикл завершения
+                }
+                catch
+                {
+                    attempt++;
+                    var delay = Math.Min(30, Math.Pow(2, Math.Min(attempt, 5)));
+                    try { await Task.Delay(TimeSpan.FromSeconds(delay)); }
+                    catch (OperationCanceledException) { return; }
+                }
+            }
+        });
+    }
+
+    private async Task ConnectOutboundAsync(string deviceId, string host, int port)
+    {
+        var client = new TcpClient { NoDelay = true };
+        await client.ConnectAsync(host, port);
+
+        var connection = new TcpConnection(client);
+        _outbound[deviceId] = connection;
+
+        try
+        {
+            // Приветствие + запрос истории
+            await connection.SendJsonAsync(new SyncMessage
+            {
+                Type = "hello",
+                DeviceId = _settings.DeviceId,
+                DeviceName = _settings.DeviceName
+            }, _cts?.Token ?? default);
+
+            await connection.SendJsonAsync(new SyncMessage
+            {
+                Type = "historyRequest",
+                DeviceId = _settings.DeviceId,
+                DeviceName = _settings.DeviceName
+            }, _cts?.Token ?? default);
+
+            await ReceiveLoopAsync(connection, _cts?.Token ?? default);
+        }
+        finally
+        {
+            _outbound.TryRemove(deviceId, out _);
+            connection.Dispose();
+        }
     }
 
     // MARK: - Peers
 
-    private void AddPeer(PeerInfo peer)
+    private void TouchPeer(string deviceId, string deviceName, string host, int port)
     {
-        _peers[peer.DeviceId] = peer;
-        PublishPeers();
-    }
-
-    private void RemovePeer(string deviceId)
-    {
-        _peers.TryRemove(deviceId, out _);
-        PublishPeers();
-    }
-
-    private void PublishPeers()
-    {
-        var list = _peers.Values.ToList();
-        OnPeersChanged?.Invoke(list);
-    }
-
-    // MARK: - mDNS
-
-    private void StartMdns()
-    {
-        try
+        var info = new PeerInfo
         {
-            _mdnsService = new MulticastService();
-            _mdnsService.Start();
-
-            _serviceDiscovery = new ServiceDiscovery(_mdnsService);
-
-            // Реклама нашего сервиса
-            if (_listenPort > 0)
-            {
-                _serviceProfile = new ServiceProfile($"ClipShare-{_settings.DeviceId}", "_clipshare._tcp", (ushort)_listenPort);
-                _serviceProfile.AddProperty("deviceId", _settings.DeviceId);
-                _serviceProfile.AddProperty("deviceName", _settings.DeviceName);
-                _serviceProfile.AddProperty("port", _listenPort.ToString());
-
-                _serviceDiscovery.Advertise(_serviceProfile);
-            }
-
-            // Обнаружение других устройств
-            _serviceDiscovery.ServiceInstanceDiscovered += (sender, args) =>
-            {
-                try
-                {
-                    var instanceName = args.ServiceInstanceName.ToString();
-                    
-                    // Пропускаем себя
-                    if (instanceName.Contains(_settings.DeviceId))
-                        return;
-
-                    // Извлекаем host:port из SRV-записей в сообщении
-                    var srvRecords = args.Message.AdditionalRecords
-                        .OfType<Makaretu.Dns.SRVRecord>()
-                        .Where(r => r.Name == args.ServiceInstanceName)
-                        .ToList();
-
-                    if (srvRecords.Count == 0)
-                        return;
-
-                    var srv = srvRecords[0];
-                    var target = srv.Target.ToString();
-                    var port = (int)srv.Port;
-
-                    // Пытаемся разрешить target в IP через A-записи
-                    string host = target;
-                    var aRecords = args.Message.AdditionalRecords
-                        .OfType<Makaretu.Dns.ARecord>()
-                        .Where(r => r.Name == srv.Target)
-                        .ToList();
-
-                    if (aRecords.Count > 0)
-                    {
-                        host = aRecords[0].Address.ToString();
-                    }
-
-                    var peer = new PeerInfo
-                    {
-                        DeviceId = srv.Name.ToString().Split('.')[0].Replace("ClipShare-", ""),
-                        DisplayName = srv.Name.ToString().Split('.')[0],
-                        Host = host,
-                        Port = port
-                    };
-
-                    AddPeer(peer);
-
-                    // Автоподключение к обнаруженному устройству
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            await ConnectWithRetryAsync(peer, maxRetries: 3);
-                        }
-                        catch
-                        {
-                            // Не удалось подключиться — пиры будут обнаружены повторно
-                        }
-                    });
-                }
-                catch
-                {
-                    // Ошибка обработки — игнорируем
-                }
-            };
-        }
-        catch (Exception ex)
-        {
-            OnError?.Invoke($"mDNS error: {ex.Message}");
-        }
-    }
-
-    /// <summary>
-    /// Ручное подключение к пиру по host:port.
-    /// </summary>
-    public async Task ConnectToPeerManuallyAsync(string host, int port)
-    {
-        var peer = new PeerInfo
-        {
-            DeviceId = $"manual-{host}:{port}",
-            DisplayName = $"{host}:{port}",
+            DeviceId = deviceId,
+            DisplayName = string.IsNullOrEmpty(deviceName) ? deviceId : deviceName,
             Host = host,
             Port = port
         };
 
-        AddPeer(peer);
-        await ConnectWithRetryAsync(peer);
+        _peers[deviceId] = new PeerState { Info = info, LastSeenUtc = DateTime.UtcNow };
+        PublishPeers();
     }
 
-    private async Task ConnectWithRetryAsync(PeerInfo peer, int maxRetries = 5)
+    private void PrunePeersLoopAsync()
     {
-        for (int attempt = 0; attempt < maxRetries && _running; attempt++)
+        var token = _cts?.Token ?? default;
+        while (_running && !token.IsCancellationRequested)
         {
-            try
+            try { Task.Delay(TimeSpan.FromSeconds(5), token).GetAwaiter().GetResult(); }
+            catch (OperationCanceledException) { break; }
+
+            var now = DateTime.UtcNow;
+            var removed = false;
+            foreach (var kvp in _peers)
             {
-                await ConnectToPeerAsync(peer);
-                return; // Успех
-            }
-            catch
-            {
-                if (attempt < maxRetries - 1)
+                if (now - kvp.Value.LastSeenUtc > PeerTimeout)
                 {
-                    // Экспоненциальная backoff-задержка
-                    var delay = TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, attempt)));
-                    await Task.Delay(delay);
+                    _peers.TryRemove(kvp.Key, out _);
+                    removed = true;
                 }
             }
+            if (removed) PublishPeers();
         }
     }
 
-    private async Task ConnectToPeerAsync(PeerInfo peer)
+    private void PublishPeers()
     {
-        if (_outboundSockets.ContainsKey(peer.DeviceId))
-            return;
-
-        var ws = new ClientWebSocket();
-        var uri = new Uri($"ws://{peer.Host}:{peer.Port}/sync");
-
-        await ws.ConnectAsync(uri, _cts?.Token ?? default);
-        _outboundSockets[peer.DeviceId] = ws;
-
-        // Отправить hello при подключении
-        var hello = new SyncMessage
-        {
-            Type = "hello",
-            DeviceId = _settings.DeviceId,
-            DeviceName = _settings.DeviceName
-        };
-
-        var json = JsonSerializer.Serialize(hello);
-        var bytes = Encoding.UTF8.GetBytes(json);
-
-        await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, _cts?.Token ?? default);
-
-        // Запросить историю
-        var historyRequest = new SyncMessage
-        {
-            Type = "historyRequest",
-            DeviceId = _settings.DeviceId,
-            DeviceName = _settings.DeviceName
-        };
-
-        json = JsonSerializer.Serialize(historyRequest);
-        bytes = Encoding.UTF8.GetBytes(json);
-
-        await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, _cts?.Token ?? default);
-
-        // Начать получать сообщения
-        _ = ReceiveWebSocketMessagesAsync(ws);
+        var list = _peers.Values.Select(p => p.Info).ToList();
+        OnPeersChanged?.Invoke(list);
     }
 
-    private async Task ReceiveWebSocketMessagesAsync(ClientWebSocket ws)
+    private int ResolveListenPort()
     {
-        var buffer = new byte[8192];
-        var messageBuilder = new StringBuilder();
+        var port = _settings.ListenPort;
+        return port > 0 && port <= 65535 ? port : DefaultPort;
+    }
 
+    private static string GetLocalIPAddress()
+    {
         try
         {
-            while (_running && ws.State == WebSocketState.Open)
+            foreach (var ip in Dns.GetHostAddresses(Dns.GetHostName()))
             {
-                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), _cts?.Token ?? default);
-
-                if (result.MessageType == WebSocketMessageType.Close)
-                    break;
-
-                messageBuilder.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
-
-                if (result.EndOfMessage)
-                {
-                    var message = messageBuilder.ToString();
-                    messageBuilder.Clear();
-
-                    ProcessMessage(message);
-                }
+                if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
+                    return ip.ToString();
             }
         }
-        catch (WebSocketException)
+        catch
         {
-            // Соединение закрыто — нормально
+            // Сеть недоступна
         }
-        catch (OperationCanceledException)
-        {
-            // Отмена — нормально
-        }
-        finally
-        {
-            _outboundSockets.TryRemove(GetDeviceIdFromSocket(ws), out _);
-        }
+        return "127.0.0.1";
     }
 
-    private string GetDeviceIdFromSocket(ClientWebSocket ws)
-    {
-        // Найти DeviceId по socket
-        foreach (var kvp in _outboundSockets)
-        {
-            if (kvp.Value == ws)
-                return kvp.Key;
-        }
-        return string.Empty;
-    }
+    // MARK: - TCP connection wrapper
 
-    public void Dispose()
+    /// <summary>
+    /// Тонкая обёртка над TcpClient: сериализует записи в поток
+    /// (SemaphoreSlim) и предоставляет ReadExactAsync для length-prefixed кадров.
+    /// </summary>
+    private sealed class TcpConnection : IDisposable
     {
-        if (!_disposed)
+        private readonly TcpClient _client;
+        private readonly NetworkStream _stream;
+        private readonly SemaphoreSlim _writeLock = new(1, 1);
+
+        public string RemoteHost { get; }
+        public int RemotePort { get; }
+
+        public TcpConnection(TcpClient client)
         {
-            _disposed = true;
-            Stop();
-            _cts?.Dispose();
+            _client = client;
+            _stream = client.GetStream();
+
+            var host = "unknown";
+            var port = 0;
+            if (client.Client.RemoteEndPoint is IPEndPoint ep)
+            {
+                host = ep.Address.ToString();
+                port = ep.Port;
+            }
+            RemoteHost = host;
+            RemotePort = port;
+        }
+
+        public async Task SendJsonAsync(SyncMessage message, CancellationToken token)
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(message, new JsonSerializerOptions());
+            await SendJsonRawAsync(bytes, token);
+        }
+
+        public async Task SendJsonRawAsync(byte[] payload, CancellationToken token)
+        {
+            await _writeLock.WaitAsync(token);
+            try
+            {
+                var header = new byte[4];
+                header[0] = (byte)(payload.Length >> 24);
+                header[1] = (byte)(payload.Length >> 16);
+                header[2] = (byte)(payload.Length >> 8);
+                header[3] = (byte)payload.Length;
+
+                await _stream.WriteAsync(header, token);
+                await _stream.WriteAsync(payload, token);
+                await _stream.FlushAsync(token);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// Прочитать ровно count байт или вернуть null (соединение закрыто/ошибка).
+        /// </summary>
+        public async Task<byte[]?> ReadExactAsync(int count, CancellationToken token)
+        {
+            var buffer = new byte[count];
+            var offset = 0;
+            while (offset < count)
+            {
+                int read;
+                try
+                {
+                    read = await _stream.ReadAsync(buffer.AsMemory(offset, count - offset), token);
+                }
+                catch
+                {
+                    return null;
+                }
+                if (read == 0) return null; // закрыто удалённой стороной
+                offset += read;
+            }
+            return buffer;
+        }
+
+        public void Dispose()
+        {
+            try { _stream.Dispose(); } catch { }
+            try { _client.Close(); } catch { }
+            _writeLock.Dispose();
         }
     }
 }

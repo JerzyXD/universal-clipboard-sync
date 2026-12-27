@@ -38,6 +38,7 @@ public partial class SettingsWindow : Window
         UnlimitedCheckBox.IsChecked = _settings.MaxHistoryEntries == 0;
         SyncEnabledCheckBox.IsChecked = _settings.SyncEnabled;
         AutoStartCheckBox.IsChecked = _settings.AutoStart;
+        ListenPortTextBox.Text = _settings.ListenPort.ToString();
 
         // Локальный адрес этого устройства
         LocalAddressTextBox.Text = MainAppState?.LocalAddress ?? "недоступно";
@@ -112,6 +113,9 @@ public partial class SettingsWindow : Window
         // Сохранить настройки
         _settings.DeviceName = DeviceNameTextBox.Text?.Trim() ?? string.Empty;
 
+        var oldPort = _settings.ListenPort;
+        var syncChangedPort = false;
+
         if (UnlimitedCheckBox.IsChecked == true)
         {
             _settings.MaxHistoryEntries = 0;
@@ -127,11 +131,30 @@ public partial class SettingsWindow : Window
         _settings.SyncEnabled = SyncEnabledCheckBox.IsChecked == true;
         _settings.AutoStart = AutoStartCheckBox.IsChecked == true;
 
+        // Порт прослушивания (валидация: 1..65535, иначе — старое значение)
+        if (int.TryParse(ListenPortTextBox.Text?.Trim(), out var port) && port is > 0 and <= 65535)
+        {
+            _settings.ListenPort = port;
+            syncChangedPort = port != oldPort;
+        }
+        else
+        {
+            ListenPortTextBox.Text = _settings.ListenPort.ToString();
+            MessageBox.Show("Неверный порт — оставлено предыдущее значение.", "Предупреждение", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+
         // Применить переименование устройства
         if (MainAppState is AppState appState)
         {
             appState.ApplyDeviceNameChange();
             appState.ReloadHistory();
+            appState.ApplySyncEnabledChange();
+
+            // Если порт изменился — перезапустить синхронизацию на новом порту
+            if (syncChangedPort)
+            {
+                appState.RestartSync();
+            }
         }
 
         DialogResult = true;
